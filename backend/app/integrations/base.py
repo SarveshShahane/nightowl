@@ -85,6 +85,8 @@ ACTION_PROVIDER: dict[str, str] = {
     C.ACTION_CANCEL_EVENT: "google_calendar",
     C.ACTION_POST_MESSAGE: "slack",
     C.ACTION_CREATE_COMMENT: "github",
+    C.ACTION_APPROVE_PR: "github",
+    C.ACTION_REJECT_PR: "github",
     C.ACTION_CREATE_TASK: "nightowl",
     C.ACTION_REMEMBER: "nightowl",
 }
@@ -99,7 +101,12 @@ PROVIDER_CAPABILITIES: dict[str, set[str]] = {
         C.ACTION_CANCEL_EVENT,
     },
     "slack": {C.ACTION_POST_MESSAGE},
-    "github": {C.ACTION_CREATE_COMMENT, C.ACTION_CREATE_TASK},
+    "github": {
+        C.ACTION_CREATE_COMMENT,
+        C.ACTION_CREATE_TASK,
+        C.ACTION_APPROVE_PR,
+        C.ACTION_REJECT_PR,
+    },
     "nightowl": {C.ACTION_CREATE_TASK, C.ACTION_REMEMBER},
 }
 

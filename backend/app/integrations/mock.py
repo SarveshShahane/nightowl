@@ -111,6 +111,29 @@ class MockProviderState:
                         payload=payload,
                     )
                 )
+
+            # Mirror calendar updates/cancellations onto the original event record
+            # so availability reads stay consistent with provider mutations.
+            if self.provider == "google_calendar" and kind in (
+                "update_calendar_event",
+                "cancel_calendar_event",
+            ):
+                base_event = db.scalar(
+                    select(ExternalRecord).where(
+                        ExternalRecord.provider == "google_calendar",
+                        ExternalRecord.kind == "create_calendar_event",
+                        ExternalRecord.external_id == external_id,
+                    )
+                )
+                if base_event:
+                    updated_payload = dict(base_event.payload or {})
+                    if kind == "cancel_calendar_event":
+                        updated_payload["status"] = "cancelled"
+                    else:
+                        updated_payload.update(payload)
+                    base_event.payload = updated_payload
+                    base_event.version += 1
+
             db.commit()
 
         if fault == "timeout_after_commit":
@@ -206,6 +229,39 @@ class MockProviderState:
             db.execute(stmt)
             db.execute(delete(ProviderFault))
             db.commit()
+
+
+def record_live_effect(
+    provider: str,
+    kind: str,
+    external_id: str,
+    idempotency_key: str,
+    payload: dict[str, Any],
+) -> None:
+    """Persist an idempotent live provider record so ExecutionEngine verification stays consistent."""
+    with SessionLocal() as db:
+        existing = db.scalar(
+            select(ExternalRecord).where(
+                ExternalRecord.provider == provider,
+                ExternalRecord.kind == kind,
+                ExternalRecord.idempotency_key == idempotency_key,
+            )
+        )
+        if existing:
+            existing.external_id = external_id
+            existing.payload = payload
+            existing.version += 1
+        else:
+            db.add(
+                ExternalRecord(
+                    provider=provider,
+                    kind=kind,
+                    external_id=external_id,
+                    idempotency_key=idempotency_key,
+                    payload=payload,
+                )
+            )
+        db.commit()
 
 
 def utcnow() -> datetime:
