@@ -24,7 +24,9 @@ from app.intelligence.temporal import TimeWindow, detect_duration_minutes, parse
 SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 
 MEETING_RE = re.compile(
-    r"\b(meet|meeting|call|sync|catch up|chat|discuss|huddle|jump on a call|availability|"
+    r"\b(meet|meeting|sync|catch up|chat|discuss|huddle|availability|"
+    r"(?:phone|video|quick|zoom|teams|intro|follow[- ]?up)\s+call|"
+    r"(?:jump|hop|get)\s+on\s+a\s+call|call\s+(?:with|at|on|for|to discuss)|"
     r"free (on|at|this)|calendar invite|schedule (a|our|the)|book (a|some) time)\b",
     re.I,
 )
@@ -42,7 +44,29 @@ DECISION_RE = re.compile(
 )
 URGENT_RE = re.compile(r"\b(urgent|asap|immediately|today|eod|deadline|blocking|blocked)\b", re.I)
 FYI_RE = re.compile(r"\b(fyi|for your information|no action needed|just letting you know)\b", re.I)
+CI_FAILURE_RE = re.compile(
+    r"\b(workflow run failed|ci_activity|build failed|checks? failed|deployment failed|pipeline failed|outage)\b",
+    re.I,
+)
+ACTION_VERB_REQUEST_RE = re.compile(
+    r"^(?:review|check|fix|update|deploy|merge|send|share|prepare|verify|test|investigate|look at|follow up on)\b",
+    re.I,
+)
 FINANCE_RE = re.compile(r"(\$|usd|eur|invoice|payment|wire|budget|contract)", re.I)
+RESCHEDULE_RE = re.compile(
+    r"\b(reschedule|move (?:our|the|this)|push (?:it |this |the meeting )?back|"
+    r"shift (?:our|the|this)|postpone|different time|change (?:the |our )?time)\b",
+    re.I,
+)
+CANCEL_RE = re.compile(
+    r"\b(cancel (?:our|the|this)|call off|won't be able to make|can't make (?:it|our|the)|"
+    r"need to cancel|skip this week)\b",
+    re.I,
+)
+CONFIRM_RE = re.compile(
+    r"\b(confirmed for|works for me|that works|sounds good|see you then|count me in)\b",
+    re.I,
+)
 
 
 @dataclass
@@ -63,6 +87,7 @@ class MeetingSignal:
     duration_minutes: int
     ambiguous: bool
     evidence: str
+    timezone_hint: str | None = None
 
 
 @dataclass
@@ -72,6 +97,17 @@ class TaskSignal:
     due_at: datetime | None
     confidence: float
     evidence: str
+
+
+@dataclass
+class ActionSuggestion:
+    kind: str  # "create_task" | "remember" | "reply" | "post_message" | "create_comment" | "send_email"
+    title: str
+    body: str = ""
+    channel: str | None = None
+    priority: str = "normal"
+    reason: str = ""
+    confidence: float = 0.7
 
 
 @dataclass
@@ -87,6 +123,9 @@ class Analysis:
     tasks: list[TaskSignal] = field(default_factory=list)
     project_hint: str | None = None
     decision: str | None = None
+    suggested_actions: list[ActionSuggestion] = field(default_factory=list)
+    memory_notes: list[dict[str, str]] = field(default_factory=list)
+    reply_draft: str | None = None
     provider: str = "heuristic"
 
     def as_dict(self) -> dict:
@@ -113,6 +152,7 @@ class Analysis:
                         else None
                     ),
                     "evidence": self.meeting.evidence,
+                    "timezone_hint": self.meeting.timezone_hint,
                 }
                 if self.meeting
                 else None
@@ -133,10 +173,25 @@ class Analysis:
                     "owner": t.owner,
                     "due_at": t.due_at.isoformat() if t.due_at else None,
                     "confidence": round(t.confidence, 3),
+                    "evidence": t.evidence,
                 }
                 for t in self.tasks
             ],
             "decision": self.decision,
+            "suggested_actions": [
+                {
+                    "kind": a.kind,
+                    "title": a.title,
+                    "body": a.body,
+                    "channel": a.channel,
+                    "priority": a.priority,
+                    "reason": a.reason,
+                    "confidence": round(a.confidence, 3),
+                }
+                for a in self.suggested_actions
+            ],
+            "memory_notes": self.memory_notes,
+            "reply_draft": self.reply_draft,
             "provider": self.provider,
         }
 
@@ -150,33 +205,77 @@ def analyze(
     timezone: str = "UTC",
     direction: str = "inbound",
     known_projects: list[str] | None = None,
+    source: str = "email",
 ) -> Analysis:
     text = f"{subject or ''}. {body}".strip()
     lowered = text.lower()
     sentences = [s.strip() for s in SENTENCE_SPLIT.split(text) if s.strip()]
     rationale: list[str] = []
 
+    is_github = source == "github"
+    is_ci_failure = bool(CI_FAILURE_RE.search(lowered))
+
     # ---- intent ---------------------------------------------------------
     confidence = 0.5
     intent = C.INTENT_FYI
 
     meeting_evidence = ""
-    for sentence in sentences:
-        if MEETING_RE.search(sentence):
-            meeting_evidence = sentence
-            break
+    if not is_github and not is_ci_failure:
+        for sentence in sentences:
+            if MEETING_RE.search(sentence):
+                meeting_evidence = sentence
+                break
 
     promise_sentences = [s for s in sentences if _promise_re(direction).search(s)]
-    request_sentences = [s for s in sentences if REQUEST_RE.search(s)]
+    request_sentences = [
+        s
+        for s in sentences
+        if REQUEST_RE.search(s) or (direction == "inbound" and not is_github and ACTION_VERB_REQUEST_RE.search(s))
+    ]
+    has_sched_context = bool(
+        not is_github
+        and not is_ci_failure
+        and (
+            meeting_evidence
+            or (subject and MEETING_RE.search(subject))
+            or re.search(
+                r"\b(?:video|phone|zoom|teams|review|sync|our|the|this|a)\s+call\b"
+                r"|\bcall\s+(?:with|at|on|for|to discuss)\b"
+                r"|\b(meeting|sync|huddle|calendar|invite|slot|session|standup|1:1|catch[- ]?up|this week|tomorrow|today)\b",
+                f"{subject or ''} {text}".lower(),
+            )
+            or parse_window(text, now, timezone) is not None
+        )
+    )
 
-    if meeting_evidence:
+    if is_ci_failure:
+        intent = C.INTENT_TASK_ASSIGNMENT
+        confidence = 0.85
+        rationale.append("CI or deployment failure detected; tracking investigation task.")
+    elif CANCEL_RE.search(lowered) and has_sched_context:
+        intent = C.INTENT_MEETING_CANCEL
+        confidence = 0.87
+        rationale.append("Cancellation language detected in a scheduling context.")
+    elif RESCHEDULE_RE.search(lowered) and has_sched_context:
+        intent = C.INTENT_MEETING_RESCHEDULE
+        confidence = 0.87
+        rationale.append("Rescheduling language detected with scheduling context.")
+    elif CONFIRM_RE.search(lowered) and has_sched_context:
+        intent = C.INTENT_MEETING_CONFIRM
+        confidence = 0.84
+        rationale.append("Confirmation of a proposed meeting or time.")
+    elif meeting_evidence:
         intent = C.INTENT_MEETING_REQUEST
         confidence = 0.88
         rationale.append("Meeting language detected with a scheduling signal.")
     elif request_sentences:
         intent = C.INTENT_TASK_ASSIGNMENT
         confidence = 0.72
-        rationale.append("Addressed to the user as a request.")
+        rationale.append("Addressed to the user as an actionable request.")
+    elif is_github and direction == "inbound" and not FYI_RE.search(lowered):
+        intent = C.INTENT_TASK_ASSIGNMENT
+        confidence = 0.72
+        rationale.append("Active inbound GitHub pull request/issue requires review.")
     elif promise_sentences:
         intent = C.INTENT_COMMITMENT
         confidence = 0.7
@@ -198,13 +297,28 @@ def analyze(
         rationale.append("No strong intent signal; defaulting to informational.")
 
     # ---- urgency / response --------------------------------------------
-    urgency = "high" if URGENT_RE.search(lowered) else "normal"
+    urgency = "high" if (URGENT_RE.search(lowered) or is_ci_failure) else "normal"
     if FINANCE_RE.search(lowered):
         urgency = "high" if urgency == "high" else "normal"
-    requires_response = bool(QUESTION_RE.search(text)) and intent in (
-        C.INTENT_QUESTION,
-        C.INTENT_MEETING_REQUEST,
-        C.INTENT_TASK_ASSIGNMENT,
+    requires_response = (
+        intent == C.INTENT_MEETING_CONFIRM
+        or (
+            bool(QUESTION_RE.search(text))
+            and intent
+            in (
+                C.INTENT_QUESTION,
+                C.INTENT_MEETING_REQUEST,
+                C.INTENT_MEETING_RESCHEDULE,
+                C.INTENT_MEETING_CANCEL,
+                C.INTENT_TASK_ASSIGNMENT,
+            )
+        )
+        or (
+            intent == C.INTENT_TASK_ASSIGNMENT
+            and direction == "inbound"
+            and not is_ci_failure
+            and not is_github
+        )
     )
 
     # ---- commitment extraction -----------------------------------------
@@ -228,7 +342,15 @@ def analyze(
     for sentence in request_sentences:
         if any(_same_sentence(sentence, c.evidence) for c in commitments):
             continue
-        if intent == C.INTENT_MEETING_REQUEST and MEETING_RE.search(sentence):
+        if intent in (
+            C.INTENT_MEETING_REQUEST,
+            C.INTENT_MEETING_RESCHEDULE,
+            C.INTENT_MEETING_CANCEL,
+        ) and (
+            MEETING_RE.search(sentence)
+            or RESCHEDULE_RE.search(sentence)
+            or CANCEL_RE.search(sentence)
+        ):
             continue
         deadline, deadline_conf = parse_deadline(sentence, now, timezone)
         commitments.append(
@@ -244,8 +366,13 @@ def analyze(
 
     # ---- meeting --------------------------------------------------------
     meeting: MeetingSignal | None = None
-    if intent == C.INTENT_MEETING_REQUEST or (meeting_evidence and intent != C.INTENT_FYI):
-        window = parse_window(text, now, timezone)
+    if intent in (
+        C.INTENT_MEETING_REQUEST,
+        C.INTENT_MEETING_RESCHEDULE,
+        C.INTENT_MEETING_CANCEL,
+    ) or (meeting_evidence and intent != C.INTENT_FYI):
+        tz_hint = _detect_timezone_hint(text)
+        window = parse_window(text, now, tz_hint or timezone)
         purpose = _meeting_purpose(subject, body)
         meeting = MeetingSignal(
             purpose=purpose,
@@ -254,11 +381,32 @@ def analyze(
             duration_minutes=detect_duration_minutes(text),
             ambiguous=window is None or window.confidence < 0.6,
             evidence=(meeting_evidence or text)[:300],
+            timezone_hint=tz_hint,
         )
 
     # ---- tasks ----------------------------------------------------------
     tasks: list[TaskSignal] = []
-    if intent == C.INTENT_TASK_ASSIGNMENT:
+    if is_ci_failure:
+        tasks.append(
+            TaskSignal(
+                title=f"Investigate CI failure: {_meeting_purpose(subject, body)[:90]}",
+                owner="user",
+                due_at=None,
+                confidence=0.82,
+                evidence=(subject or body)[:240],
+            )
+        )
+    elif is_github and direction == "inbound" and intent == C.INTENT_TASK_ASSIGNMENT and not request_sentences:
+        tasks.append(
+            TaskSignal(
+                title=f"Review PR: {_meeting_purpose(subject, body)[:95]}",
+                owner="user",
+                due_at=None,
+                confidence=0.76,
+                evidence=(subject or body)[:240],
+            )
+        )
+    elif intent == C.INTENT_TASK_ASSIGNMENT:
         for sentence in request_sentences[:2]:
             deadline, _ = parse_deadline(sentence, now, timezone)
             tasks.append(
@@ -285,6 +433,42 @@ def analyze(
                 decision = sentence[:240]
                 break
 
+    # ---- dynamic suggested actions & durable memories -------------------
+    suggested_actions: list[ActionSuggestion] = []
+    for t in tasks[:2]:
+        suggested_actions.append(
+            ActionSuggestion(
+                kind=C.ACTION_CREATE_TASK,
+                title=t.title,
+                body=t.evidence,
+                priority=urgency,
+                reason="Actionable item extracted from message",
+                confidence=t.confidence,
+            )
+        )
+    if decision:
+        suggested_actions.append(
+            ActionSuggestion(
+                kind=C.ACTION_REMEMBER,
+                title=f"Decision: {(subject or decision)[:90]}",
+                body=decision,
+                priority="normal",
+                reason="Confirmed decision captured for future Q&A",
+                confidence=confidence,
+            )
+        )
+    if requires_response and direction == "inbound":
+        suggested_actions.append(
+            ActionSuggestion(
+                kind="reply",
+                title=subject or "Reply",
+                body="",
+                priority=urgency,
+                reason="Inbound request or question warrants a reply",
+                confidence=confidence,
+            )
+        )
+
     evidence = [meeting_evidence] if meeting_evidence else []
     evidence += [s[:200] for s in request_sentences[:2]]
     evidence += [c.evidence for c in commitments[:2]]
@@ -301,6 +485,7 @@ def analyze(
         tasks=tasks,
         project_hint=project_hint,
         decision=decision,
+        suggested_actions=suggested_actions,
     )
 
 
@@ -334,6 +519,31 @@ def _title_from_purpose(purpose: str) -> str:
     words = purpose.split()
     title = " ".join(words[:8])
     return title[:80] if title else "Meeting"
+
+
+def _detect_timezone_hint(text: str) -> str | None:
+    lowered = text.lower()
+    if re.search(r"\b(ist|india standard time|indian standard time)\b", lowered):
+        return "Asia/Kolkata"
+    if re.search(r"\b(uk time|london time|bst|gmt)\b", lowered):
+        return "Europe/London"
+    if re.search(r"\b(utc)\b", lowered):
+        return "UTC"
+    if re.search(r"\b(cet|cest|central european time)\b", lowered):
+        return "Europe/Berlin"
+    if re.search(r"\b(jst|tokyo time)\b", lowered):
+        return "Asia/Tokyo"
+    if re.search(r"\b(sgt|singapore time)\b", lowered):
+        return "Asia/Singapore"
+    if re.search(r"\b(aest|aedt|sydney time)\b", lowered):
+        return "Australia/Sydney"
+    if re.search(r"\b(pacific time|pst|pdt)\b", lowered):
+        return "America/Los_Angeles"
+    if re.search(r"\b(eastern time|est|edt)\b", lowered):
+        return "America/New_York"
+    if re.search(r"\b(central time|cst|cdt)\b", lowered):
+        return "America/Chicago"
+    return None
 
 
 def _task_title(sentence: str) -> str:

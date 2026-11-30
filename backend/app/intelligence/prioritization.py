@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core import constants as C
-from app.core.dates import format_dt
+from app.core.dates import format_dt, to_local
 from app.db.models import Commitment, Memory, Meeting, Person, Project, Task, User
 
 
@@ -98,9 +98,9 @@ def attention(db: Session, user: User, *, limit: int = 6) -> list[AttentionItem]
                         + (f"Your {project.name} deadline may be affected." if project else "")
                     ),
                     evidence=[
-                        f"Commitment recorded {format_dt(commitment.created_at, '%b %-d')} (confidence {commitment.confidence:.0%})",
+                        f"Commitment recorded {format_dt(to_local(commitment.created_at, user.timezone), '%b %-d')} (confidence {commitment.confidence:.0%})",
                         (
-                            f"Deadline: {format_dt(commitment.deadline, '%a %b %-d')}"
+                            f"Deadline: {format_dt(to_local(commitment.deadline, user.timezone), '%a %b %-d')}"
                             if commitment.deadline
                             else "No explicit deadline"
                         ),
@@ -129,7 +129,11 @@ def attention(db: Session, user: User, *, limit: int = 6) -> list[AttentionItem]
                     detail=(
                         f"{task.title} is blocked"
                         + (f" by {blockers[0]}" if blockers else " by an unresolved dependency")
-                        + (f" and is due {format_dt(task.due_at, '%a %b %-d')}." if task.due_at else ".")
+                        + (
+                            f" and is due {format_dt(to_local(task.due_at, user.timezone), '%a %b %-d')}."
+                            if task.due_at
+                            else "."
+                        )
                     ),
                     evidence=[f"Task status: {task.status}", f"Deadline risk: {risk}"],
                     suggested_action="Resolve the dependency or renegotiate the deadline",
@@ -173,13 +177,14 @@ def attention(db: Session, user: User, *, limit: int = 6) -> list[AttentionItem]
             continue
         starts = meeting.starts_at if meeting.starts_at.tzinfo else meeting.starts_at.replace(tzinfo=timezone.utc)
         if now <= starts <= soon and not meeting.briefing:
+            local_starts = to_local(starts, user.timezone)
             items.append(
                 AttentionItem(
                     id=meeting.id,
                     kind="meeting_unprepared",
                     severity="normal",
                     title=f"No briefing yet: {meeting.title}",
-                    detail=f"{meeting.title} starts {format_dt(starts, '%a %b %-d at %-I:%M %p')}.",
+                    detail=f"{meeting.title} starts {format_dt(local_starts, '%a %b %-d at %-I:%M %p')}.",
                     evidence=["Meeting is within 18 hours", "No briefing recorded"],
                     suggested_action="Generate a briefing",
                     href="/calendar",
@@ -206,7 +211,11 @@ def attention(db: Session, user: User, *, limit: int = 6) -> list[AttentionItem]
                     title=f"You promised: {commitment.description[:70]}",
                     detail=(
                         f"Promised to {counterparty.name if counterparty else 'a colleague'}"
-                        + (f" by {format_dt(commitment.deadline, '%a %b %-d')}." if commitment.deadline else ".")
+                        + (
+                            f" by {format_dt(to_local(commitment.deadline, user.timezone), '%a %b %-d')}."
+                            if commitment.deadline
+                            else "."
+                        )
                     ),
                     evidence=[f"Confidence {commitment.confidence:.0%}", f"Status: {commitment.status}"],
                     suggested_action="Send it, or send a revised timeline",

@@ -210,6 +210,64 @@ def find_slots(
     # fantastic Tuesday slot is not an answer to "Wednesday afternoon". If that
     # day is full, later days are a fair counter-offer; earlier days never are.
     if preferred_window:
+        pref_start = _as_utc(preferred_window[0])
+        pref_end = pref_start + duration
+        if pref_start > _as_utc(now) + timedelta(hours=2) and not any(
+            abs((s.starts_at - pref_start).total_seconds()) < 60 for s in candidates
+        ):
+            conflict = next(
+                (
+                    block
+                    for block in busy
+                    if block.kind != "focus"
+                    and overlaps(
+                        pref_start - timedelta(minutes=buffer_minutes),
+                        pref_end + timedelta(minutes=buffer_minutes),
+                        _as_utc(block.start),
+                        _as_utc(block.end),
+                    )
+                ),
+                None,
+            )
+            if not conflict:
+                pref_local_start = pref_start.astimezone(tz)
+                pref_local_end = pref_end.astimezone(tz)
+                in_hours = (
+                    pref_local_start.weekday() < 5
+                    and work_start <= pref_local_start.time()
+                    and pref_local_end.time() <= work_end
+                )
+                reasons = ["matches_requested_window"]
+                score = 90.0
+                if not in_hours:
+                    reasons.append("outside_working_hours")
+                    score -= 15.0
+                if any(
+                    block.kind == "focus"
+                    and overlaps(pref_start, pref_end, _as_utc(block.start), _as_utc(block.end))
+                    for block in busy
+                ):
+                    reasons.append("overlaps_focus_block")
+                    score -= 25.0
+                if attendee_timezones:
+                    for attendee_tz in attendee_timezones:
+                        atz = _tz(attendee_tz)
+                        if not (
+                            attendee_start <= pref_start.astimezone(atz).time()
+                            and pref_end.astimezone(atz).time() <= attendee_end
+                        ):
+                            score -= 60
+                            reasons.append(f"outside_{attendee_tz}_hours")
+                candidates.append(
+                    Slot(
+                        starts_at=pref_start,
+                        ends_at=pref_end,
+                        score=score,
+                        reasons=reasons,
+                        timezone=timezone_name,
+                    )
+                )
+
         preferred_day = _as_utc(preferred_window[0]).astimezone(tz).date()
         same_day = [slot for slot in candidates if slot.starts_at.astimezone(tz).date() == preferred_day]
         if same_day:

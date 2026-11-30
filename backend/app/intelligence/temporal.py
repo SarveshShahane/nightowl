@@ -7,6 +7,7 @@ ambiguous rather than guessed at with false confidence.
 
 from __future__ import annotations
 
+import calendar
 import re
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
@@ -45,34 +46,54 @@ PARTS_OF_DAY = {
 }
 
 MONTHS = {
-    name: index
-    for index, name in enumerate(
-        [
-            "january",
-            "february",
-            "march",
-            "april",
-            "may",
-            "june",
-            "july",
-            "august",
-            "september",
-            "october",
-            "november",
-            "december",
-        ],
-        start=1,
-    )
+    **{
+        name: index
+        for index, name in enumerate(
+            [
+                "january",
+                "february",
+                "march",
+                "april",
+                "may",
+                "june",
+                "july",
+                "august",
+                "september",
+                "october",
+                "november",
+                "december",
+            ],
+            start=1,
+        )
+    },
+    "jan": 1,
+    "feb": 2,
+    "mar": 3,
+    "apr": 4,
+    "jun": 6,
+    "jul": 7,
+    "aug": 8,
+    "sep": 9,
+    "sept": 9,
+    "oct": 10,
+    "nov": 11,
+    "dec": 12,
 }
 
+_MONTH_PATTERN = "|".join(sorted(MONTHS, key=len, reverse=True))
 TIME_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", re.I)
 TIME_24_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 WEEKDAY_RE = re.compile(r"\b(" + "|".join(sorted(WEEKDAYS, key=len, reverse=True)) + r")\b", re.I)
 PART_RE = re.compile(r"\b(" + "|".join(PARTS_OF_DAY) + r")\b", re.I)
 RELATIVE_RE = re.compile(r"\b(today|tomorrow|tonight|next week|this week|next month)\b", re.I)
 MONTH_DAY_RE = re.compile(
-    r"\b(" + "|".join(MONTHS) + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b", re.I
+    r"\b(" + _MONTH_PATTERN + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(20\d{2}))?\b", re.I
 )
+DAY_MONTH_RE = re.compile(
+    r"\b(\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+(" + _MONTH_PATTERN + r")(?:,?\s+(20\d{2}))?\b", re.I
+)
+ISO_DATE_RE = re.compile(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b")
+SLASH_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(20\d{2}))?\b")
 DURATION_RE = re.compile(r"\b(\d{1,3})\s*(min|mins|minutes|hour|hours|hr|hrs)\b", re.I)
 MEETING_VERB_RE = re.compile(
     r"\b(meet|meeting|call|sync|catch up|available|availability|free|schedule|book|huddle)\b",
@@ -133,23 +154,56 @@ def parse_window(text: str, now: datetime, tz_name: str = "UTC") -> TimeWindow |
     weekday_match = _best_weekday_match(lowered)
     relative_match = RELATIVE_RE.search(lowered)
     month_match = MONTH_DAY_RE.search(lowered)
+    day_month_match = DAY_MONTH_RE.search(lowered)
+    iso_match = ISO_DATE_RE.search(lowered)
+    slash_match = SLASH_DATE_RE.search(lowered)
 
-    if weekday_match:
-        target = WEEKDAYS[weekday_match.group(1).lower()]
-        day = _next_weekday(local_now, target, allow_today=("next" not in lowered))
-        confidence += 0.2
-    elif month_match:
-        month = MONTHS[month_match.group(1).lower()]
-        day_num = int(month_match.group(2))
-        year = local_now.year
+    if iso_match:
+        try:
+            day = datetime(
+                int(iso_match.group(1)),
+                int(iso_match.group(2)),
+                int(iso_match.group(3)),
+                tzinfo=tz,
+            )
+            confidence += 0.25
+        except ValueError:
+            day = None
+    if day is None and slash_match:
+        try:
+            month_num = int(slash_match.group(1))
+            day_num = int(slash_match.group(2))
+            year = int(slash_match.group(3)) if slash_match.group(3) else local_now.year
+            candidate = datetime(year, month_num, day_num, tzinfo=tz)
+            if not slash_match.group(3) and candidate.date() < local_now.date():
+                candidate = datetime(year + 1, month_num, day_num, tzinfo=tz)
+            day = candidate
+            confidence += 0.2
+        except ValueError:
+            day = None
+    if day is None and (month_match or day_month_match):
+        if month_match:
+            month = MONTHS[month_match.group(1).lower()]
+            day_num = int(month_match.group(2))
+            explicit_year = int(month_match.group(3)) if month_match.group(3) else None
+        else:
+            assert day_month_match is not None
+            day_num = int(day_month_match.group(1))
+            month = MONTHS[day_month_match.group(2).lower()]
+            explicit_year = int(day_month_match.group(3)) if day_month_match.group(3) else None
+        year = explicit_year or local_now.year
         try:
             day = datetime(year, month, day_num, tzinfo=tz)
         except ValueError:
             return None
-        if day.date() < local_now.date():
+        if not explicit_year and day.date() < local_now.date():
             day = datetime(year + 1, month, day_num, tzinfo=tz)
+        confidence += 0.25 if explicit_year else 0.2
+    elif day is None and weekday_match:
+        target = WEEKDAYS[weekday_match.group(1).lower()]
+        day = _next_weekday(local_now, target, allow_today=("next" not in lowered))
         confidence += 0.2
-    elif relative_match:
+    elif day is None and relative_match:
         token = relative_match.group(1).lower()
         if token in ("today", "tonight"):
             day = local_now
@@ -195,7 +249,16 @@ def parse_window(text: str, now: datetime, tz_name: str = "UTC") -> TimeWindow |
             return None
 
     duration = detect_duration_minutes(text)
-    evidence = (weekday_match or month_match or relative_match or time_match or TIME_24_RE.search(lowered))
+    evidence = (
+        iso_match
+        or slash_match
+        or month_match
+        or day_month_match
+        or weekday_match
+        or relative_match
+        or time_match
+        or TIME_24_RE.search(lowered)
+    )
     return TimeWindow(
         start=start_local.astimezone(ZoneInfo("UTC")),
         end=(start_local + timedelta(minutes=duration)).astimezone(ZoneInfo("UTC")),
@@ -245,10 +308,14 @@ def parse_deadline(text: str, now: datetime, tz_name: str = "UTC") -> tuple[date
     lowered = text.lower()
 
     if re.search(r"\bnext week\b", lowered):
-        return (local_now + timedelta(days=7)).replace(hour=17, minute=0), 0.4
+        return (local_now + timedelta(days=7)).replace(hour=17, minute=0, second=0, microsecond=0), 0.4
     if re.search(r"\bthis week\b", lowered):
         friday = _next_weekday(local_now, 4)
-        return friday.replace(hour=17, minute=0), 0.45
-    if re.search(r"\bend of (the )?(week|month)\b", lowered):
-        return (local_now + timedelta(days=3)).replace(hour=17, minute=0), 0.35
+        return friday.replace(hour=17, minute=0, second=0, microsecond=0), 0.45
+    if re.search(r"\bend of (the )?week\b", lowered):
+        friday = _next_weekday(local_now, 4)
+        return friday.replace(hour=17, minute=0, second=0, microsecond=0), 0.45
+    if re.search(r"\bend of (the )?month\b", lowered):
+        last_day = calendar.monthrange(local_now.year, local_now.month)[1]
+        return local_now.replace(day=last_day, hour=17, minute=0, second=0, microsecond=0), 0.4
     return None, 0.0
