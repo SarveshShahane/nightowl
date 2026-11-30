@@ -21,11 +21,13 @@ from sqlalchemy import select
 
 from app.context.resolver import busy_blocks
 from app.core import constants as C
+from app.core.config.settings import settings
 from app.core.dates import format_dt
-from app.db.models import Action, Approval, Meeting, Person, Task
+from app.db.models import Action, Approval, Integration, Meeting, Person, Task
 from app.execution.verification import verify_action
 from app.intelligence.scheduling import find_slots
 from app.observability import audit
+from app.workflows.common import slack_reply_target_from_event
 from app.workflows.runtime import STEP_BLOCKED, STEP_CONTINUE, STEP_DONE, STEP_FAILED, StepContext, StepOutcome
 
 
@@ -223,10 +225,43 @@ def choose_time(ctx: StepContext) -> StepOutcome:
     )
 
 
+def _google_calendar_available(db, user_id: str) -> bool:
+    if settings.integration_mode != "live":
+        return True
+    rows = db.scalars(
+        select(Integration).where(
+            Integration.user_id == user_id,
+            Integration.provider.in_(["google_calendar", "gmail"]),
+        )
+    )
+    return any(
+        row.status != C.INTEGRATION_DISCONNECTED and bool(row.encrypted_refresh_token)
+        for row in rows
+    )
+
+
 def prepare_event_action(ctx: StepContext) -> StepOutcome:
     data = ctx.data
+    if data.get("calendar_skipped"):
+        return StepOutcome(STEP_CONTINUE, note="calendar skipped (Google disconnected)")
     if data.get("event_action_id"):
         return StepOutcome(STEP_CONTINUE, note="calendar action already proposed")
+
+    slack_target = slack_reply_target_from_event(ctx.event, data.get("thread_key"))
+    if slack_target and not _google_calendar_available(ctx.db, ctx.user.id):
+        audit.record(
+            ctx.db,
+            ctx.user.id,
+            C.AUDIT_POLICY,
+            "Google Calendar not connected; skipping calendar event and replying in Slack",
+            workflow_id=ctx.workflow.id,
+            severity="warning",
+        )
+        return StepOutcome(
+            STEP_CONTINUE,
+            updates={"calendar_skipped": True, "calendar_unavailable": True},
+            note="Google Calendar disconnected; proceeding directly to Slack reply",
+        )
 
     analysis = data.get("analysis") or {}
     meeting_signal = analysis.get("meeting") or {}
@@ -288,6 +323,8 @@ def prepare_event_action(ctx: StepContext) -> StepOutcome:
 
 def execute_event_action(ctx: StepContext) -> StepOutcome:
     data = ctx.data
+    if data.get("calendar_skipped"):
+        return StepOutcome(STEP_CONTINUE, note="calendar skipped")
     action_id = data.get("event_action_id")
     if not action_id:
         return StepOutcome(STEP_FAILED, error="no calendar action to execute")
@@ -303,6 +340,24 @@ def execute_event_action(ctx: StepContext) -> StepOutcome:
         approval = _approval_for_action(ctx, action.id)
         return StepOutcome(STEP_BLOCKED, note="awaiting approval", approval_id=approval.id if approval else None)
     if action.state != C.ACTION_SUCCEEDED:
+        if (
+            "Google account is not connected" in str(action.error or "")
+            and slack_reply_target_from_event(ctx.event, data.get("thread_key"))
+        ):
+            audit.record(
+                ctx.db,
+                ctx.user.id,
+                C.AUDIT_POLICY,
+                "Google Calendar disconnected; continuing to Slack DM reply",
+                detail={"action_id": action.id},
+                workflow_id=ctx.workflow.id,
+                severity="warning",
+            )
+            return StepOutcome(
+                STEP_CONTINUE,
+                updates={"calendar_skipped": True, "calendar_unavailable": True},
+                note="calendar disconnected; replying in Slack",
+            )
         return StepOutcome(STEP_FAILED, error=f"calendar action {action.state}: {action.error}")
 
     meeting = _upsert_meeting(ctx, action)
@@ -314,6 +369,8 @@ def execute_event_action(ctx: StepContext) -> StepOutcome:
 
 
 def verify_event(ctx: StepContext) -> StepOutcome:
+    if ctx.data.get("calendar_skipped"):
+        return StepOutcome(STEP_CONTINUE, note="calendar skipped")
     action_id = ctx.data.get("event_action_id")
     action = ctx.db.get(Action, action_id) if action_id else None
     if action is None:
@@ -390,40 +447,79 @@ def send_confirmation(ctx: StepContext) -> StepOutcome:
         return StepOutcome(STEP_CONTINUE, updates={"confirmation_state": "sent"}, note="confirmation sent")
 
     person = ctx.db.get(Person, data.get("person_id")) if data.get("person_id") else None
-    if not person or not person.emails:
-        return StepOutcome(STEP_CONTINUE, updates={"confirmation_skipped": True}, note="no recipient")
-
     analysis = data.get("analysis") or {}
     meeting_signal = analysis.get("meeting") or {}
     when_human = _human_when(chosen.get("starts_at"), ctx.user.timezone)
+    slack_target = slack_reply_target_from_event(ctx.event, data.get("thread_key"))
 
-    subject, body = ctx.provider.compose_email(
-        intent="meeting_proposal" if data.get("needs_negotiation") else "meeting_confirmation",
-        recipient_name=person.name,
-        user_name=ctx.user.name,
-        subject=meeting_signal.get("title") or "Meeting",
-        facts={
-            "when_human": when_human,
-            "duration_minutes": meeting_signal.get("duration_minutes", 45),
-            "title": meeting_signal.get("title") or "Meeting",
-            "agenda": _agenda(data),
-        },
-    )
+    if slack_target:
+        title = meeting_signal.get("title") or meeting_signal.get("purpose") or "Meeting"
+        if data.get("calendar_unavailable"):
+            default_msg = (
+                f"Noted {title} for {when_human}! "
+                "(Google Calendar isn't connected in NightOwl yet, so no calendar invite was created.)"
+            )
+        else:
+            default_msg = (
+                f"Proposed {title} for {when_human}."
+                if data.get("needs_negotiation")
+                else f"Booked {title} for {when_human}."
+            )
+        _, slack_text = ctx.provider.compose_reply(
+            channel_type="slack",
+            intent="meeting_proposal" if data.get("needs_negotiation") else "meeting_confirmation",
+            recipient_name=person.name if person else "there",
+            user_name=ctx.user.name,
+            subject=title,
+            facts={
+                "title": title,
+                "when_human": when_human,
+                "duration_minutes": meeting_signal.get("duration_minutes", 45),
+                "reply_draft": default_msg,
+            },
+        )
+        action, verdict = ctx.engine.propose(
+            C.ACTION_POST_MESSAGE,
+            {
+                **slack_target,
+                "text": slack_text,
+                "is_routine_ack": True,
+            },
+            workflow_id=ctx.workflow.id,
+            idempotency_key=f"meeting-confirm:{ctx.workflow.id}",
+            note="meeting lifecycle: confirmation Slack message",
+        )
+    else:
+        if not person or not person.emails:
+            return StepOutcome(STEP_CONTINUE, updates={"confirmation_skipped": True}, note="no recipient")
 
-    action, verdict = ctx.engine.propose(
-        C.ACTION_SEND_EMAIL,
-        {
-            "to": [person.emails[0]],
-            "subject": subject,
-            "body": body,
-            "thread_id": data.get("thread_key"),
-            "in_reply_to": data.get("message_id"),
-            "is_routine_ack": True,
-        },
-        workflow_id=ctx.workflow.id,
-        idempotency_key=f"meeting-confirm:{ctx.workflow.id}",
-        note="meeting lifecycle: confirmation email",
-    )
+        subject, body = ctx.provider.compose_email(
+            intent="meeting_proposal" if data.get("needs_negotiation") else "meeting_confirmation",
+            recipient_name=person.name,
+            user_name=ctx.user.name,
+            subject=meeting_signal.get("title") or "Meeting",
+            facts={
+                "when_human": when_human,
+                "duration_minutes": meeting_signal.get("duration_minutes", 45),
+                "title": meeting_signal.get("title") or "Meeting",
+                "agenda": _agenda(data),
+            },
+        )
+
+        action, verdict = ctx.engine.propose(
+            C.ACTION_SEND_EMAIL,
+            {
+                "to": [person.emails[0]],
+                "subject": subject,
+                "body": body,
+                "thread_id": data.get("thread_key"),
+                "in_reply_to": data.get("message_id"),
+                "is_routine_ack": True,
+            },
+            workflow_id=ctx.workflow.id,
+            idempotency_key=f"meeting-confirm:{ctx.workflow.id}",
+            note="meeting lifecycle: confirmation email",
+        )
 
     updates = {"confirmation_action_id": action.id, "email_policy": verdict.as_dict()}
 
@@ -446,6 +542,8 @@ def send_confirmation(ctx: StepContext) -> StepOutcome:
 
 def prepare_briefing(ctx: StepContext) -> StepOutcome:
     data = ctx.data
+    if data.get("calendar_skipped"):
+        return StepOutcome(STEP_CONTINUE, note="briefing skipped (no calendar event)")
     meeting_id = data.get("meeting_id")
     meeting = ctx.db.get(Meeting, meeting_id) if meeting_id else None
     if meeting is None:
@@ -547,7 +645,11 @@ def record_followups(ctx: StepContext) -> StepOutcome:
         if conversation:
             conversation.state = C.CONVERSATION_RESOLVED
             conversation.last_activity_at = datetime.now(timezone.utc)
-            conversation.summary = f"Meeting scheduled for {meeting.title if meeting else 'the request'}."
+            conversation.summary = (
+                f"Replied on Slack regarding {data.get('subject') or 'the meeting request'}."
+                if data.get("calendar_skipped")
+                else f"Meeting scheduled for {meeting.title if meeting else 'the request'}."
+            )
 
     audit.record(
         ctx.db,
@@ -570,9 +672,13 @@ def record_followups(ctx: StepContext) -> StepOutcome:
 # --------------------------------------------------------------------------
 def _attendee_timezones(ctx: StepContext, person: Person | None) -> list[str]:
     """Return attendee zones that differ from the user's (those constrain the slot)."""
-    if not person or not person.timezone or person.timezone == ctx.user.timezone:
-        return []
-    return [person.timezone]
+    zones: list[str] = []
+    if person and person.timezone and person.timezone != ctx.user.timezone:
+        zones.append(person.timezone)
+    hint = ((ctx.data.get("analysis") or {}).get("meeting") or {}).get("timezone_hint")
+    if hint and hint != ctx.user.timezone and hint not in zones:
+        zones.append(hint)
+    return zones
 
 
 def _approval_for_action(ctx: StepContext, action_id: str) -> Approval | None:
