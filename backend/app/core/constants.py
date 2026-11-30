@@ -39,6 +39,8 @@ ACTION_CANCEL_EVENT = "cancel_calendar_event"
 ACTION_POST_MESSAGE = "post_message"
 ACTION_CREATE_TASK = "create_task"
 ACTION_CREATE_COMMENT = "create_comment"
+ACTION_APPROVE_PR = "approve_pr"
+ACTION_REJECT_PR = "reject_pr"
 ACTION_REMEMBER = "write_memory"
 
 # --------------------------------------------------------------------------
@@ -101,6 +103,9 @@ MEMORY_DELETED = "deleted"
 # Intents extracted from communication.
 # --------------------------------------------------------------------------
 INTENT_MEETING_REQUEST = "meeting_request"
+INTENT_MEETING_RESCHEDULE = "meeting_reschedule"
+INTENT_MEETING_CANCEL = "meeting_cancel"
+INTENT_MEETING_CONFIRM = "meeting_confirm"
 INTENT_QUESTION = "question"
 INTENT_COMMITMENT = "commitment"
 INTENT_TASK_ASSIGNMENT = "task_assignment"
