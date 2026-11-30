@@ -22,7 +22,7 @@ def resume_workflow(
     workflow_id: str, db: Session = Depends(get_db), user: User = Depends(current_user)
 ):
     workflow = assert_owner(db.get(Workflow, workflow_id), user.id, what="workflow")
-    if kill_switch_active(user):
+    if kill_switch_active(user, db):
         raise HTTPException(status_code=409, detail="kill switch is active")
     if workflow.status in (C.WORKFLOW_COMPLETED, C.WORKFLOW_CANCELLED):
         raise HTTPException(status_code=409, detail=f"workflow is {workflow.status}")

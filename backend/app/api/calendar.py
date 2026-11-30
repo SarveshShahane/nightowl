@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
+from app.api.schemas import TranscriptIngestRequest
 from app.api.serializers import Lookups, dt, meeting_out
 from app.context.resolver import busy_blocks
 from app.core import constants as C
 from app.db.models import Meeting, User
 from app.db.session import get_db
 from app.intelligence.scheduling import find_slots
+from app.workflows.transcript_ingest import ingest_meeting_transcript
 
 router = APIRouter(tags=["calendar"])
 
@@ -35,7 +37,7 @@ def calendar(
             select(Meeting)
             .where(
                 Meeting.user_id == user.id,
-                Meeting.status.in_([C.MEETING_SCHEDULED, C.MEETING_PROPOSED]),
+                Meeting.status.in_([C.MEETING_SCHEDULED, C.MEETING_PROPOSED, C.MEETING_COMPLETED]),
             )
             .order_by(Meeting.starts_at)
         )
@@ -73,3 +75,43 @@ def calendar(
 
 def _utc(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+@router.post("/calendar/meetings/{meeting_id}/transcript")
+def ingest_transcript_for_meeting(
+    meeting_id: str,
+    body: TranscriptIngestRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Ingest post-meeting notes/transcript for an existing meeting and extract outcomes."""
+    res = ingest_meeting_transcript(
+        db,
+        user,
+        transcript=body.transcript,
+        meeting_id=meeting_id,
+        project_id=body.project_id,
+        title=body.title,
+    )
+    if res["blocked"]:
+        raise HTTPException(status_code=409, detail=res["summary"])
+    return res
+
+
+@router.post("/calendar/transcripts")
+def ingest_adhoc_transcript(
+    body: TranscriptIngestRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Ingest ad-hoc meeting notes/transcript without a pre-existing calendar record."""
+    res = ingest_meeting_transcript(
+        db,
+        user,
+        transcript=body.transcript,
+        project_id=body.project_id,
+        title=body.title,
+    )
+    if res["blocked"]:
+        raise HTTPException(status_code=409, detail=res["summary"])
+    return res

@@ -7,10 +7,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
+from app.api.schemas import WorkspaceQuestionRequest
 from app.api.serializers import Lookups, conversation_out, event_out, message_out
 from app.core.security.isolation import assert_owner
-from app.db.models import Conversation, Event, Message, User
+from app.db.models import Conversation, Event, Message, Project, User
 from app.db.session import get_db
+from app.intelligence.qa import answer_workspace_question
 
 router = APIRouter(tags=["communications"])
 
@@ -40,7 +42,27 @@ def list_conversations(
             )
         )
         conversations.append(conversation_out(conversation, messages, lookups))
-    return {"conversations": conversations, "count": len(conversations)}
+    projects = [
+        {"id": p.id, "name": p.name, "status": p.status}
+        for p in db.scalars(select(Project).where(Project.user_id == user.id).order_by(Project.name))
+    ]
+    return {"conversations": conversations, "count": len(conversations), "projects": projects}
+
+
+@router.post("/conversations/ask")
+def ask_workspace(
+    body: WorkspaceQuestionRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Multi-turn, evidence-backed Q&A across conversations, tasks, commitments, decisions, and memory."""
+    return answer_workspace_question(
+        db,
+        user,
+        question=body.question,
+        project_id=body.project_id,
+        history=body.history,
+    )
 
 
 @router.get("/conversations/{conversation_id}")

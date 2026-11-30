@@ -20,6 +20,7 @@ from app.api.serializers import (
 )
 from app.core import constants as C
 from app.core.control import kill_switch_active
+from app.core.dates import to_local
 from app.db.models import (
     Action,
     Approval,
@@ -35,6 +36,7 @@ from app.db.models import (
 )
 from app.db.session import get_db
 from app.intelligence.prioritization import attention
+from app.workflows.daily_digest import generate_daily_digest
 
 router = APIRouter(tags=["overview"])
 
@@ -83,8 +85,8 @@ def overview(db: Session = Depends(get_db), user: User = Depends(current_user)):
 
     attention_items = attention(db, user, limit=4)
     controls = {
-        "autonomous_execution": not kill_switch_active(user),
-        "kill_switch": kill_switch_active(user),
+        "autonomous_execution": not kill_switch_active(user, db),
+        "kill_switch": kill_switch_active(user, db),
         "pending_approvals": db.scalar(
             select(func.count(Approval.id)).where(
                 Approval.user_id == user.id, Approval.decision.is_(None)
@@ -152,9 +154,7 @@ def overview(db: Session = Depends(get_db), user: User = Depends(current_user)):
         )
     ]
 
-    local_hour = now.astimezone(
-        tz=__import__("zoneinfo").ZoneInfo(user.timezone)
-    ).hour if user.timezone else now.hour
+    local_hour = to_local(now, user.timezone).hour
 
     return {
         "greeting": _greeting(local_hour),
@@ -208,3 +208,9 @@ def autonomy_stats(db: Session = Depends(get_db), user: User = Depends(current_u
         "by_autonomy": autonomy_counts,
         "success_rate": round(succeeded / total, 3) if total else None,
     }
+
+
+@router.get("/overview/digest")
+def daily_digest(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    """Daily executive brief of today's meetings, deadlines, tasks, approvals, and inbox."""
+    return generate_daily_digest(db, user)

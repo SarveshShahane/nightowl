@@ -15,10 +15,11 @@ from app.api.deps import current_user, execution_engine
 from app.api.schemas import ApprovalDecision, KillSwitchRequest, PolicyUpdate
 from app.api.serializers import action_out, approval_out, user_out, workflow_out
 from app.core import constants as C
-from app.core.control import kill_switch_active, set_kill_switch
+from app.core.control import engage_kill_switch, kill_switch_active
 from app.db.models import Action, Approval, User, Workflow
 from app.db.session import get_db
-from app.execution.engine import ExecutionEngine
+from app.execution.engine import ExecutionEngine, ExecutionError
+from app.integrations.github_live import reconcile_pr_decision_state
 from app.observability import audit
 from app.workflows.registry import get_runtime
 
@@ -33,7 +34,10 @@ def list_approvals(db: Session = Depends(get_db), user: User = Depends(current_u
         .where(Approval.user_id == user.id, Approval.decision.is_(None))
         .order_by(Approval.requested_at)
     ):
-        pending.append(approval_out(approval, db.get(Action, approval.action_id)))
+        action = db.get(Action, approval.action_id)
+        if action is None or action.state != C.ACTION_AWAITING_APPROVAL:
+            continue
+        pending.append(approval_out(approval, action))
 
     decided = [
         approval_out(approval, db.get(Action, approval.action_id))
@@ -60,21 +64,35 @@ def decide_approval(
         raise HTTPException(status_code=404, detail="approval not found")
     if approval.decision:
         raise HTTPException(status_code=409, detail="approval already decided")
-    if kill_switch_active(user) and body.approved:
+    if kill_switch_active(user, db) and body.approved:
         raise HTTPException(
             status_code=409,
             detail="Kill switch is active. Deactivate it before approving actions.",
         )
 
-    action = engine.decide(
-        approval_id, approved=body.approved, decided_by="user", note=body.note
-    )
+    try:
+        action = engine.decide(
+            approval_id,
+            approved=body.approved,
+            decided_by="user",
+            note=body.note,
+            edited_payload=body.edited_payload,
+        )
+    except ExecutionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     workflow = db.get(Workflow, action.workflow_id) if action.workflow_id else None
 
     if body.approved:
         action = engine.execute(action)
+        if action.kind in (C.ACTION_APPROVE_PR, C.ACTION_REJECT_PR) and action.state == C.ACTION_SUCCEEDED:
+            reconcile_pr_decision_state(db, user, action=action)
         db.commit()
-        if workflow:
+        if (
+            workflow
+            and workflow.status not in (C.WORKFLOW_COMPLETED, C.WORKFLOW_CANCELLED)
+            and not kill_switch_active(user, db)
+        ):
             workflow = get_runtime().run(db, workflow, user)
     else:
         if workflow and workflow.status in (
@@ -106,7 +124,7 @@ def decide_approval(
 def get_policies(db: Session = Depends(get_db), user: User = Depends(current_user)):
     return {
         "user": user_out(user),
-        "kill_switch": kill_switch_active(user),
+        "kill_switch": kill_switch_active(user, db),
         "effective": {
             "autonomy_ceiling": __import__("app.core.config.settings", fromlist=["settings"]).settings.autonomy_ceiling,
             "require_approval_for_high_risk": __import__(
@@ -147,47 +165,11 @@ def kill_switch(
     db: Session = Depends(get_db),
     user: User = Depends(current_user),
 ):
-    set_kill_switch(user, body.active)
-
-    cancelled_actions = 0
-    cancelled_workflows = 0
-    if body.active:
-        for action in db.scalars(
-            select(Action).where(
-                Action.user_id == user.id,
-                Action.state.notin_(list(C.TERMINAL_ACTION_STATES)),
-            )
-        ):
-            action.state = C.ACTION_CANCELLED
-            action.error = "kill switch active"
-            cancelled_actions += 1
-        for workflow in db.scalars(
-            select(Workflow).where(
-                Workflow.user_id == user.id,
-                Workflow.status.in_([C.WORKFLOW_RUNNING, C.WORKFLOW_WAITING]),
-            )
-        ):
-            workflow.status = C.WORKFLOW_CANCELLED
-            workflow.error = "kill switch active"
-            cancelled_workflows += 1
-
-    audit.record(
-        db,
-        user.id,
-        C.AUDIT_SECURITY,
-        f"Kill switch {'activated' if body.active else 'released'}",
-        detail={
-            "reason": body.reason,
-            "cancelled_actions": cancelled_actions,
-            "cancelled_workflows": cancelled_workflows,
-        },
-        actor="user",
-        severity="critical" if body.active else "warning",
+    summary = engage_kill_switch(
+        db, user, active=body.active, reason=body.reason, actor="user"
     )
     db.commit()
     return {
-        "active": body.active,
-        "cancelled_actions": cancelled_actions,
-        "cancelled_workflows": cancelled_workflows,
+        **summary,
         "user": user_out(user),
     }

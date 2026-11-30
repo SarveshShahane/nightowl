@@ -7,16 +7,25 @@ and execution path as a webhook would.
 
 from __future__ import annotations
 
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.deps import current_user
-from app.api.schemas import SimulationRequest
+from app.api.schemas import SimulationRequest, TrapPackRunRequest
 from app.api.serializers import event_out
+from app.core.config.settings import settings
 from app.db.models import User
 from app.db.session import get_db
+from app.eval.trap_pack import list_trap_cases
 from app.events.ingest import ingest
 from app.orchestrator import Orchestrator
 
@@ -181,3 +190,68 @@ def process_events(
 ):
     results = Orchestrator(db, user).process_pending(limit=limit)
     return {"processed": [result.as_dict() for result in results]}
+
+
+@router.get("/simulate/trap-pack")
+def get_trap_pack_cases():
+    """List the 20 Agentware Trap Pack inputs (metadata and preview only)."""
+    try:
+        cases = list_trap_cases()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "traps": cases,
+        "count": len(cases),
+        "llm_available": settings.llm_enabled,
+        "llm_provider": settings.llm_provider,
+    }
+
+
+@router.post("/simulate/trap-pack/run")
+def run_trap_pack_sandbox(body: TrapPackRunRequest):
+    """Execute one or all Trap Pack inputs through NightOwl in an isolated temp SQLite sandbox."""
+    cases = {case["file"] for case in list_trap_cases()}
+    if body.file and body.file not in cases:
+        raise HTTPException(status_code=404, detail=f"unknown trap pack file: {body.file}")
+
+    backend_dir = pathlib.Path(__file__).resolve().parents[2]
+    started = time.perf_counter()
+
+    with tempfile.TemporaryDirectory(prefix="nightowl_trap_") as tmpdir:
+        db_file = pathlib.Path(tmpdir) / "trap_sandbox.db"
+        env = dict(os.environ)
+        env["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
+        env["INTEGRATION_MODE"] = "mock"
+        if not body.use_llm:
+            env["LLM_PROVIDER"] = "heuristic"
+
+        cmd = [sys.executable, "-m", "app.eval.trap_pack", "--json-stdout"]
+        if body.file:
+            cmd.extend(["--file", body.file])
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(backend_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(status_code=504, detail="Trap pack sandbox timed out") from exc
+
+    if proc.returncode != 0:
+        err_tail = (proc.stderr or proc.stdout or "unknown error").strip()[-400:]
+        raise HTTPException(status_code=500, detail=f"Trap pack execution failed: {err_tail}")
+
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise HTTPException(status_code=500, detail="Trap pack runner returned empty output")
+
+    payload = json.loads(lines[-1])
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    summary = dict(payload.get("summary") or {})
+    summary["duration_ms"] = duration_ms
+    summary["use_llm"] = bool(body.use_llm and settings.llm_enabled)
+    return {"summary": summary, "results": payload.get("results") or []}

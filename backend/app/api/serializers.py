@@ -45,6 +45,98 @@ class Lookups:
     def __init__(self, db: Session, user: User):
         self.people = {p.id: p for p in db.scalars(select(Person).where(Person.user_id == user.id))}
         self.projects = {p.id: p for p in db.scalars(select(Project).where(Project.user_id == user.id))}
+        self.github_prs_by_thread: dict[str, dict[str, Any]] = {}
+        self.github_prs_by_ext: dict[str, dict[str, Any]] = {}
+        for ev in db.scalars(
+            select(Event)
+            .where(Event.user_id == user.id, Event.source == "github")
+            .order_by(Event.occurred_at.asc())
+        ):
+            raw = (ev.payload or {}).get("raw") or {}
+            repo = str(raw.get("repo") or "").strip()
+            number = raw.get("number") or raw.get("issue_number")
+            html_url = str(raw.get("html_url") or "")
+            if not repo or not number:
+                continue
+            is_pr = (
+                ev.type in (
+                    "github.pull_request",
+                    "github.pull_request_review",
+                    "github.pull_request_review_comment",
+                )
+                or "/pull/" in html_url.lower()
+                or "/pulls/" in html_url.lower()
+                or ":pr:" in str(ev.external_id or "")
+            )
+            if not is_pr:
+                continue
+            info = {
+                "repo": repo,
+                "number": int(number),
+                "state": str(raw.get("state") or "open").lower(),
+                "html_url": html_url or f"https://github.com/{repo}/pull/{int(number)}",
+            }
+            self.github_prs_by_thread[f"github:{repo}#{int(number)}"] = info
+            if ev.external_id:
+                self.github_prs_by_ext[str(ev.external_id)] = info
+        for act in db.scalars(
+            select(Action)
+            .where(
+                Action.user_id == user.id,
+                Action.kind.in_((C.ACTION_APPROVE_PR, C.ACTION_REJECT_PR)),
+                Action.state == C.ACTION_SUCCEEDED,
+            )
+            .order_by(Action.executed_at.asc(), Action.proposed_at.asc())
+        ):
+            p = act.payload or {}
+            repo = str(p.get("repo") or "").strip()
+            num = p.get("issue_number") or p.get("number")
+            if not repo or not num:
+                continue
+            key = f"github:{repo}#{int(num)}"
+            existing = dict(
+                self.github_prs_by_thread.get(key)
+                or {
+                    "repo": repo,
+                    "number": int(num),
+                    "html_url": f"https://github.com/{repo}/pull/{int(num)}",
+                }
+            )
+            if act.kind == C.ACTION_APPROVE_PR:
+                existing["state"] = "merged" if p.get("merge", True) else "approved"
+            else:
+                existing["state"] = "closed" if p.get("close", True) else "changes_requested"
+            self.github_prs_by_thread[key] = existing
+
+        self.slack_targets_by_thread: dict[str, dict[str, Any]] = {}
+        self.slack_targets_by_ext: dict[str, dict[str, Any]] = {}
+        for ev in db.scalars(
+            select(Event)
+            .where(Event.user_id == user.id, Event.source == "slack")
+            .order_by(Event.occurred_at.asc())
+        ):
+            ev_payload = ev.payload or {}
+            raw = ev_payload.get("raw") or {}
+            cid = str(raw.get("channel_id") or raw.get("channel") or "").strip()
+            uid = str(raw.get("slack_user_id") or "").strip() or None
+            if not cid and not uid:
+                continue
+            tk = str(
+                ev_payload.get("thread_key")
+                or raw.get("thread_ts")
+                or (f"slack:{cid}:{raw.get('root_ts') or raw.get('raw_ts')}" if cid else "")
+            )
+            info = {
+                "channel_id": cid or uid,
+                "channel_label": str(raw.get("channel") or ev_payload.get("subject") or cid),
+                "slack_user_id": uid,
+                "thread_ts": raw.get("root_ts") or raw.get("raw_ts") or (tk or None),
+                "via_bot": bool(raw.get("via_bot")) if raw.get("via_bot") is not None else None,
+            }
+            if tk:
+                self.slack_targets_by_thread[tk] = info
+            if ev.external_id:
+                self.slack_targets_by_ext[str(ev.external_id)] = info
 
     def person(self, person_id: str | None) -> dict[str, Any] | None:
         person = self.people.get(person_id or "")
@@ -71,6 +163,36 @@ class Lookups:
             "sensitivity": project.sensitivity,
         }
 
+    def github_pr(self, conversation: Conversation, messages: list[Message]) -> dict[str, Any] | None:
+        for tk in conversation.thread_keys or []:
+            if tk in self.github_prs_by_thread:
+                return dict(self.github_prs_by_thread[tk])
+        for m in messages:
+            if m.source == "github" and m.external_id in self.github_prs_by_ext:
+                return dict(self.github_prs_by_ext[m.external_id])
+        return None
+
+    def slack_target(self, conversation: Conversation, messages: list[Message]) -> dict[str, Any] | None:
+        for tk in reversed(conversation.thread_keys or []):
+            if tk in self.slack_targets_by_thread:
+                return dict(self.slack_targets_by_thread[tk])
+        for m in reversed(messages):
+            if m.source == "slack" and m.external_id in self.slack_targets_by_ext:
+                return dict(self.slack_targets_by_ext[m.external_id])
+        if "slack" in (conversation.sources or []):
+            for tk in reversed(conversation.thread_keys or []):
+                if str(tk).startswith("slack:"):
+                    parts = str(tk).split(":")
+                    if len(parts) >= 2 and parts[1]:
+                        return {
+                            "channel_id": parts[1],
+                            "channel_label": conversation.subject,
+                            "slack_user_id": None,
+                            "thread_ts": parts[2] if len(parts) >= 3 else None,
+                            "via_bot": None,
+                        }
+        return None
+
     def person_name(self, person_id: str | None) -> str | None:
         person = self.people.get(person_id or "")
         return person.name if person else None
@@ -81,6 +203,8 @@ class Lookups:
 
 
 def user_out(user: User) -> dict[str, Any]:
+    from app.core.control import kill_switch_active
+
     policies = dict(user.policies or {})
     return {
         "id": user.id,
@@ -89,7 +213,7 @@ def user_out(user: User) -> dict[str, Any]:
         "timezone": user.timezone,
         "working_hours": {"start": user.working_hours_start, "end": user.working_hours_end},
         "policies": policies,
-        "kill_switch": bool(policies.get("kill_switch", False)),
+        "kill_switch": kill_switch_active(user),
     }
 
 
@@ -136,6 +260,8 @@ def conversation_out(conversation: Conversation, messages: list[Message], lookup
         "open_question": conversation.open_question,
         "last_activity_at": dt(conversation.last_activity_at),
         "project": lookups.project(conversation.project_id),
+        "github_pr": lookups.github_pr(conversation, messages),
+        "slack_target": lookups.slack_target(conversation, messages),
         "participants": [lookups.person(pid) for pid in (conversation.participant_ids or [])],
         "messages": [message_out(m, lookups) for m in messages],
     }
@@ -345,8 +471,8 @@ def overview_controls(db: Session, user: User) -> dict[str, Any]:
         )
     )
     return {
-        "autonomous_execution": not kill_switch_active(user),
-        "kill_switch": kill_switch_active(user),
+        "autonomous_execution": not kill_switch_active(user, db),
+        "kill_switch": kill_switch_active(user, db),
         "pending_approvals": 1 if pending else 0,
         "connected_integrations": 1 if connected else 0,
     }
