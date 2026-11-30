@@ -14,6 +14,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core import constants as C
+from app.core.dates import ensure_utc, safe_tz
 from app.db.models import (
     Conversation,
     Event,
@@ -30,35 +31,77 @@ from app.intelligence.scheduling import BusyBlock
 # --------------------------------------------------------------------------
 # entities
 # --------------------------------------------------------------------------
-def resolve_person(db: Session, user: User, *, email: str | None, name: str | None = None, timezone_name: str | None = None) -> Person | None:
-    if not email and not name:
+def _looks_like_email(value: str | None) -> bool:
+    if not value or "@" not in value or value.startswith("@"):
+        return False
+    local, _, domain = value.partition("@")
+    return bool(local and "." in domain)
+
+
+def resolve_person(
+    db: Session,
+    user: User,
+    *,
+    email: str | None,
+    name: str | None = None,
+    handle: str | None = None,
+    handle_source: str | None = None,
+    timezone_name: str | None = None,
+) -> Person | None:
+    if email and not _looks_like_email(email):
+        handle = handle or email
+        email = None
+
+    if not email and not name and not handle:
         return None
 
+    people = list(db.scalars(select(Person).where(Person.user_id == user.id)))
+
     if email:
-        for person in db.scalars(select(Person).where(Person.user_id == user.id)):
-            if email.lower() in [e.lower() for e in (person.emails or [])]:
+        target_email = email.lower()
+        for person in people:
+            if target_email in [e.lower() for e in (person.emails or [])]:
+                return person
+
+    if handle:
+        clean_handle = handle.strip().lower().lstrip("@")
+        for person in people:
+            handles = person.handles or {}
+            if handle_source and str(handles.get(handle_source, "")).strip().lower().lstrip("@") == clean_handle:
+                return person
+            if any(str(v).strip().lower().lstrip("@") == clean_handle for v in handles.values()):
                 return person
 
     if name:
-        match = db.scalar(
-            select(Person).where(Person.user_id == user.id, Person.name == name)
-        )
-        if match:
-            return match
+        lowered_name = name.strip().lower()
+        for person in people:
+            if person.name.strip().lower() == lowered_name:
+                return person
 
-    if not email:
+    if not email and not (handle and name):
         return None
 
-    domain = email.split("@")[-1]
-    person = Person(
-        user_id=user.id,
-        name=name or email.split("@")[0].replace(".", " ").title(),
-        emails=[email.lower()],
-        handles={},
-        org=domain.split(".")[0].title(),
-        relationship="external" if domain not in _internal_domains(user) else "colleague",
-        timezone=timezone_name or user.timezone,
-    )
+    if email:
+        domain = email.split("@")[-1]
+        person = Person(
+            user_id=user.id,
+            name=name or email.split("@")[0].replace(".", " ").title(),
+            emails=[email.lower()],
+            handles={handle_source: handle} if (handle and handle_source) else {},
+            org=domain.split(".")[0].title(),
+            relationship="external" if domain not in _internal_domains(user) else "colleague",
+            timezone=timezone_name or user.timezone,
+        )
+    else:
+        person = Person(
+            user_id=user.id,
+            name=name or str(handle).lstrip("@"),
+            emails=[],
+            handles={handle_source or "chat": str(handle)},
+            org=None,
+            relationship="colleague",
+            timezone=timezone_name or user.timezone,
+        )
     db.add(person)
     db.flush()
     return person
@@ -110,9 +153,9 @@ def resolve_conversation(
 
     if thread_key:
         for conversation in conversations:
-            if thread_key in (conversation.participant_ids or []):
-                continue
-            if conversation.summary and thread_key in conversation.summary:
+            if thread_key in (conversation.thread_keys or []):
+                if person and person.id not in (conversation.participant_ids or []):
+                    conversation.participant_ids = list(conversation.participant_ids or []) + [person.id]
                 return conversation
 
     if subject:
@@ -120,8 +163,10 @@ def resolve_conversation(
         for conversation in conversations:
             if _normalise_subject(conversation.subject) == base:
                 if person is None or person.id in (conversation.participant_ids or []):
-                    if person and person.id not in conversation.participant_ids:
+                    if person and person.id not in (conversation.participant_ids or []):
                         conversation.participant_ids = list(conversation.participant_ids or []) + [person.id]
+                    if thread_key and thread_key not in (conversation.thread_keys or []):
+                        conversation.thread_keys = list(conversation.thread_keys or []) + [thread_key]
                     return conversation
 
     conversation = Conversation(
@@ -130,6 +175,7 @@ def resolve_conversation(
         project_id=project.id if project else None,
         state=C.CONVERSATION_PENDING,
         participant_ids=[person.id] if person else [],
+        thread_keys=[thread_key] if thread_key else [],
         sources=[event.source],
     )
     db.add(conversation)
@@ -153,10 +199,17 @@ def _internal_domains(user: User) -> list[str]:
 # --------------------------------------------------------------------------
 # availability
 # --------------------------------------------------------------------------
-def busy_blocks(db: Session, user: User, *, horizon_days: int = 10) -> list[BusyBlock]:
+def busy_blocks(
+    db: Session,
+    user: User,
+    *,
+    horizon_days: int = 10,
+    exclude_meeting_id: str | None = None,
+) -> list[BusyBlock]:
     now = datetime.now(timezone.utc)
     horizon = now + timedelta(days=horizon_days)
     blocks: list[BusyBlock] = []
+    seen_ext_ids: set[str] = set()
 
     meetings = db.scalars(
         select(Meeting).where(
@@ -166,6 +219,12 @@ def busy_blocks(db: Session, user: User, *, horizon_days: int = 10) -> list[Busy
         )
     )
     for meeting in meetings:
+        if meeting.external_id:
+            seen_ext_ids.add(meeting.external_id)
+        if exclude_meeting_id and (
+            meeting.id == exclude_meeting_id or meeting.external_id == exclude_meeting_id
+        ):
+            continue
         if not meeting.starts_at or not meeting.ends_at:
             continue
         starts = _ensure_utc(meeting.starts_at)
@@ -173,6 +232,29 @@ def busy_blocks(db: Session, user: User, *, horizon_days: int = 10) -> list[Busy
         if ends < now or starts > horizon:
             continue
         blocks.append(BusyBlock(starts, ends, meeting.title, "meeting"))
+
+    try:
+        from app.integrations.adapters import get_adapter
+
+        cal_adapter = get_adapter("google_calendar", user_id=user.id)
+        for ext in cal_adapter.list_busy(now.isoformat(), horizon.isoformat()):  # type: ignore[attr-defined]
+            ext_id = ext.get("external_id")
+            if (ext_id and ext_id in seen_ext_ids) or (
+                exclude_meeting_id and ext_id == exclude_meeting_id
+            ):
+                continue
+            ext_start = datetime.fromisoformat(str(ext["starts_at"]).replace("Z", "+00:00"))
+            ext_end = datetime.fromisoformat(str(ext["ends_at"]).replace("Z", "+00:00"))
+            blocks.append(
+                BusyBlock(
+                    _ensure_utc(ext_start),
+                    _ensure_utc(ext_end),
+                    str(ext.get("title") or "External event"),
+                    "external_calendar",
+                )
+            )
+    except Exception:
+        pass
 
     focus = (user.policies or {}).get("focus_blocks", [])
     for entry in focus:
@@ -194,12 +276,7 @@ def _focus_block(
         return None
 
     # Focus blocks are expressed in the user's local time, then stored in UTC.
-    try:
-        from zoneinfo import ZoneInfo
-
-        tz = ZoneInfo(timezone_name)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = safe_tz(timezone_name)
 
     start = now.astimezone(tz)
     for offset in range(horizon_days + 1):

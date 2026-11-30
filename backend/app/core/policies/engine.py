@@ -77,6 +77,8 @@ BASE_RISK: dict[str, str] = {
     C.ACTION_SEND_EMAIL: C.RISK_MEDIUM,
     C.ACTION_UPDATE_EVENT: C.RISK_MEDIUM,
     C.ACTION_CREATE_COMMENT: C.RISK_LOW,
+    C.ACTION_APPROVE_PR: C.RISK_HIGH,
+    C.ACTION_REJECT_PR: C.RISK_HIGH,
     C.ACTION_CANCEL_EVENT: C.RISK_HIGH,
 }
 
@@ -84,8 +86,10 @@ DEFAULT_AUTONOMY: dict[str, str] = {
     C.ACTION_REMEMBER: C.AUTONOMY_AUTONOMOUS,
     C.ACTION_CREATE_TASK: C.AUTONOMY_AUTONOMOUS,
     C.ACTION_CREATE_EVENT: C.AUTONOMY_CONDITIONAL,
-    C.ACTION_POST_MESSAGE: C.AUTONOMY_CONDITIONAL,
-    C.ACTION_CREATE_COMMENT: C.AUTONOMY_CONDITIONAL,
+    C.ACTION_POST_MESSAGE: C.AUTONOMY_APPROVAL,
+    C.ACTION_CREATE_COMMENT: C.AUTONOMY_APPROVAL,
+    C.ACTION_APPROVE_PR: C.AUTONOMY_APPROVAL,
+    C.ACTION_REJECT_PR: C.AUTONOMY_APPROVAL,
     C.ACTION_SEND_EMAIL: C.AUTONOMY_APPROVAL,
     C.ACTION_UPDATE_EVENT: C.AUTONOMY_APPROVAL,
     C.ACTION_CANCEL_EVENT: C.AUTONOMY_APPROVAL,
@@ -197,8 +201,8 @@ class PolicyEngine:
             action_kind, C.AUTONOMY_APPROVAL
         )
 
-        if action_kind == C.ACTION_SEND_EMAIL:
-            text = f"{payload.get('subject', '')} {payload.get('body', '')}".lower()
+        if action_kind in (C.ACTION_SEND_EMAIL, C.ACTION_POST_MESSAGE, C.ACTION_CREATE_COMMENT):
+            text = f"{payload.get('subject', '')} {payload.get('body', '')} {payload.get('text', '')}".lower()
             if payload.get("is_routine_ack") or any(m in text for m in ROUTINE_ACK_MARKERS):
                 if self._policy("autonomous_routine_acknowledgements", False):
                     autonomy = C.AUTONOMY_CONDITIONAL
@@ -246,6 +250,7 @@ class PolicyEngine:
         if self._policy("block_all_outbound", False) and action_kind in (
             C.ACTION_SEND_EMAIL,
             C.ACTION_POST_MESSAGE,
+            C.ACTION_CREATE_COMMENT,
         ):
             return PolicyVerdict(
                 allowed=False,
@@ -296,14 +301,14 @@ class PolicyEngine:
             matched.append("high_risk")
 
         # 5. Quiet hours: outbound communication needs a human.
-        if action_kind in (C.ACTION_SEND_EMAIL, C.ACTION_POST_MESSAGE):
+        if action_kind in (C.ACTION_SEND_EMAIL, C.ACTION_POST_MESSAGE, C.ACTION_CREATE_COMMENT):
             if self._policy("respect_quiet_hours", True) and not self._in_working_hours():
                 autonomy = _raise_autonomy(autonomy, C.AUTONOMY_APPROVAL)
                 reasons.append("policy.outside_working_hours")
                 matched.append("quiet_hours")
 
         # 6. Focus protection for scheduling.
-        if action_kind == C.ACTION_CREATE_EVENT:
+        if action_kind in (C.ACTION_CREATE_EVENT, C.ACTION_UPDATE_EVENT):
             if payload.get("overlaps_focus_block"):
                 autonomy = _raise_autonomy(autonomy, C.AUTONOMY_APPROVAL)
                 reasons.append("policy.protects_focus_time")

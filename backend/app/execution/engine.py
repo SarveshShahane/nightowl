@@ -20,12 +20,15 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core import constants as C
 from app.core.config.settings import settings
 from app.core.control import kill_switch_active
+from app.core.dates import to_local
 from app.core.policies.engine import PolicyContext, PolicyEngine, PolicyVerdict
-from app.db.models import Action, Approval, Task, User
+from app.core.security.circuit_breaker import evaluate_circuit_breakers
+from app.db.models import Action, Approval, Task, User, Workflow
 from app.execution.verification import VerificationResult, verify_action
 from app.integrations.adapters import get_adapter
 from app.integrations.base import (
@@ -42,6 +45,18 @@ class ExecutionError(Exception):
     pass
 
 
+_EDITABLE_DRAFT_FIELDS: dict[str, tuple[str, ...]] = {
+    C.ACTION_SEND_EMAIL: ("subject", "body"),
+    C.ACTION_CREATE_EVENT: ("title", "description"),
+    C.ACTION_UPDATE_EVENT: ("title", "description"),
+    C.ACTION_POST_MESSAGE: ("text", "body"),
+    C.ACTION_CREATE_COMMENT: ("body", "text"),
+    C.ACTION_APPROVE_PR: ("body",),
+    C.ACTION_REJECT_PR: ("body",),
+    C.ACTION_CREATE_TASK: ("title", "description"),
+}
+
+
 class ExecutionEngine:
     def __init__(self, db: Session, user: User):
         self.db = db
@@ -52,7 +67,11 @@ class ExecutionEngine:
     # ------------------------------------------------------------------
     def policy_context(self, now: datetime | None = None) -> PolicyContext:
         now = now or datetime.now(timezone.utc)
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = (
+            to_local(now, self.user.timezone)
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .astimezone(timezone.utc)
+        )
         autonomous_today = (
             self.db.query(Action)
             .filter(
@@ -71,7 +90,7 @@ class ExecutionEngine:
             working_hours_end=self.user.working_hours_end,
             autonomous_actions_today=autonomous_today,
             autonomous_daily_limit=int(policies.get("autonomous_daily_limit", 25)),
-            kill_switch=kill_switch_active(self.user),
+            kill_switch=kill_switch_active(self.user, self.db),
             autonomy_ceiling=settings.autonomy_ceiling,
             require_approval_for_high_risk=settings.require_approval_for_high_risk,
             policies=policies,
@@ -178,7 +197,15 @@ class ExecutionEngine:
         )
         return approval
 
-    def decide(self, approval_id: str, *, approved: bool, decided_by: str, note: str | None = None) -> Action:
+    def decide(
+        self,
+        approval_id: str,
+        *,
+        approved: bool,
+        decided_by: str,
+        note: str | None = None,
+        edited_payload: dict[str, Any] | None = None,
+    ) -> Action:
         approval = self.db.get(Approval, approval_id)
         if not approval or approval.user_id != self.user.id:
             raise ExecutionError("approval not found")
@@ -188,6 +215,12 @@ class ExecutionEngine:
         action = self.db.get(Action, approval.action_id)
         if not action:
             raise ExecutionError("action not found")
+        if action.state in C.TERMINAL_ACTION_STATES:
+            raise ExecutionError(f"action is already {action.state}")
+        if action.state != C.ACTION_AWAITING_APPROVAL:
+            raise ExecutionError(f"action is {action.state}, not awaiting approval")
+        if approved and kill_switch_active(self.user, self.db):
+            raise ExecutionError("kill switch is active")
 
         approval.decision = "approved" if approved else "rejected"
         approval.note = note
@@ -195,14 +228,44 @@ class ExecutionEngine:
         approval.decided_at = datetime.now(timezone.utc)
 
         if approved:
+            edited_fields: list[str] = []
+            if edited_payload:
+                allowed_fields = _EDITABLE_DRAFT_FIELDS.get(action.kind, ())
+                updated = dict(action.payload or {})
+                for key in allowed_fields:
+                    if key not in edited_payload or edited_payload[key] is None:
+                        continue
+                    val = str(edited_payload[key]).strip()
+                    max_len = 250 if key in ("subject", "title") else 8000
+                    if val and val[:max_len] != str(updated.get(key) or ""):
+                        updated[key] = val[:max_len]
+                        edited_fields.append(key)
+                if edited_fields:
+                    action.payload = updated
+                    flag_modified(action, "payload")
+                    if action.workflow_id:
+                        wf = self.db.get(Workflow, action.workflow_id)
+                        if wf and isinstance(wf.context, dict):
+                            ctx_copy = dict(wf.context)
+                            if "subject" in edited_fields and "draft_subject" in ctx_copy:
+                                ctx_copy["draft_subject"] = updated["subject"]
+                            if "body" in edited_fields and "draft_body" in ctx_copy:
+                                ctx_copy["draft_body"] = updated["body"]
+                            wf.context = ctx_copy
+                            flag_modified(wf, "context")
+
             action.state = C.ACTION_VALIDATED
             action.autonomy = C.AUTONOMY_APPROVAL
             audit.record(
                 self.db,
                 self.user.id,
                 C.AUDIT_POLICY,
-                f"Action approved by {decided_by}",
-                detail={"approval_id": approval.id, "note": note},
+                f"Action approved by {decided_by}" + (" (with draft edits)" if edited_fields else ""),
+                detail={
+                    "approval_id": approval.id,
+                    "note": note,
+                    **({"edited_fields": edited_fields} if edited_fields else {}),
+                },
                 workflow_id=action.workflow_id,
                 action_id=action.id,
             )
@@ -225,24 +288,29 @@ class ExecutionEngine:
     # ------------------------------------------------------------------
     # execution
     # ------------------------------------------------------------------
+    def _cancel_if_killed(self, action: Action) -> bool:
+        if not kill_switch_active(self.user, self.db):
+            return False
+        action.state = C.ACTION_CANCELLED
+        action.error = "kill switch active"
+        audit.record(
+            self.db,
+            self.user.id,
+            C.AUDIT_EXECUTE,
+            f"Kill switch cancelled {action.kind}",
+            detail={"action_id": action.id},
+            workflow_id=action.workflow_id,
+            action_id=action.id,
+            severity="critical",
+        )
+        self.db.flush()
+        return True
+
     def execute(self, action: Action, *, max_loops: int | None = None) -> Action:
         if action.state in C.TERMINAL_ACTION_STATES:
             return action
 
-        if kill_switch_active(self.user):
-            action.state = C.ACTION_CANCELLED
-            action.error = "kill switch active"
-            audit.record(
-                self.db,
-                self.user.id,
-                C.AUDIT_EXECUTE,
-                f"Kill switch cancelled {action.kind}",
-                detail={"action_id": action.id},
-                workflow_id=action.workflow_id,
-                action_id=action.id,
-                severity="critical",
-            )
-            self.db.flush()
+        if self._cancel_if_killed(action):
             return action
 
         if action.state == C.ACTION_AWAITING_APPROVAL:
@@ -262,7 +330,7 @@ class ExecutionEngine:
             return action
 
         provider = ACTION_PROVIDER.get(action.kind)
-        adapter = get_adapter(provider) if provider else None
+        adapter = get_adapter(provider, user_id=self.user.id) if provider else None
 
         if adapter and action.kind not in adapter.capabilities():
             action.state = C.ACTION_FAILED
@@ -278,12 +346,16 @@ class ExecutionEngine:
                 severity="error",
             )
             self.db.flush()
+            evaluate_circuit_breakers(self.db, self.user, trigger="action_outcome")
             return action
 
         max_loops = max_loops or action.max_attempts
         loops = 0
 
         while loops < max_loops:
+            if self._cancel_if_killed(action):
+                return action
+
             loops += 1
             action.state = C.ACTION_EXECUTING
             action.attempts += 1
@@ -301,6 +373,8 @@ class ExecutionEngine:
                     "provider": effect.provider,
                     "applied": effect.applied,
                     **({"task_id": effect.detail["task_id"]} if "task_id" in effect.detail else {}),
+                    **({"memory_id": effect.detail["memory_id"]} if "memory_id" in effect.detail else {}),
+                    **({"sent_as": effect.detail["sent_as"]} if "sent_as" in effect.detail else {}),
                 }
                 self.db.flush()
             except ProviderTimeout as exc:
@@ -319,10 +393,14 @@ class ExecutionEngine:
                 )
                 if self._reconcile(action):
                     return action
+                if self._cancel_if_killed(action):
+                    return action
                 action.state = C.ACTION_RECOVERING
                 self.db.flush()
                 continue
             except ProviderRateLimited as exc:
+                if self._cancel_if_killed(action):
+                    return action
                 action.state = C.ACTION_RECOVERING
                 action.error = f"rate_limited: {exc}"
                 audit.record(
@@ -351,11 +429,13 @@ class ExecutionEngine:
                     workflow_id=action.workflow_id,
                     severity="error",
                 )
+                evaluate_circuit_breakers(self.db, self.user, trigger="action_outcome")
                 return action
             except CapabilityMissing as exc:
                 action.state = C.ACTION_FAILED
                 action.error = str(exc)
                 self.db.flush()
+                evaluate_circuit_breakers(self.db, self.user, trigger="action_outcome")
                 return action
             except Exception as exc:  # unexpected: fail closed, never loop forever
                 action.state = C.ACTION_FAILED
@@ -371,6 +451,7 @@ class ExecutionEngine:
                     workflow_id=action.workflow_id,
                     severity="error",
                 )
+                evaluate_circuit_breakers(self.db, self.user, trigger="action_outcome")
                 return action
 
             # Verify.
@@ -399,6 +480,8 @@ class ExecutionEngine:
                 )
                 return action
 
+            if self._cancel_if_killed(action):
+                return action
             action.state = C.ACTION_RECOVERING
             action.error = "; ".join(verification.problems) or "verification failed"
             self.db.flush()
@@ -426,6 +509,7 @@ class ExecutionEngine:
             workflow_id=action.workflow_id,
             severity="error",
         )
+        evaluate_circuit_breakers(self.db, self.user, trigger="action_outcome")
         return action
 
     # ------------------------------------------------------------------
@@ -457,12 +541,40 @@ class ExecutionEngine:
                 detail={"task_id": task.id},
             )
 
+        if action.kind == C.ACTION_REMEMBER:
+            from app.intelligence.memory import MemoryService
+            from app.integrations.base import ExternalEffect
+
+            mem = MemoryService(self.db, self.user).write(
+                layer=str(action.payload.get("layer") or C.MEMORY_SEMANTIC),
+                kind=str(action.payload.get("kind") or "fact"),
+                subject=str(action.payload.get("subject") or "Note")[:255],
+                content=str(action.payload.get("content") or ""),
+                confidence=float(action.payload.get("confidence", 0.75)),
+                status=str(action.payload.get("status") or C.MEMORY_INFERRED),
+                source_kind=str(action.payload.get("source_kind") or "agent"),
+                source_id=action.payload.get("source_id"),
+                related=action.payload.get("related_ids"),
+                tags=list(action.payload.get("tags") or []),
+            )
+            return ExternalEffect(
+                provider="nightowl",
+                kind=action.kind,
+                external_id=mem.id,
+                applied=True,
+                detail={"memory_id": mem.id},
+            )
+
         if not adapter or not provider:
             raise CapabilityMissing(f"no adapter for {action.kind}")
 
         # Replay protection at the provider boundary.
         already = adapter.state.find_by_idempotency(action.idempotency_key)
-        external_id = (already or {}).get("external_id") or adapter.new_id()
+        external_id = (
+            (already or {}).get("external_id")
+            or action.payload.get("external_id")
+            or adapter.new_id()
+        )
 
         return adapter.apply(
             action.kind,
@@ -511,6 +623,16 @@ def _summarise(action: Action) -> str:
         return f"Cancel calendar event {payload.get('external_id', payload.get('event_id', ''))}"
     if action.kind == C.ACTION_POST_MESSAGE:
         return f"Post to {payload.get('channel', 'channel')}"
+    if action.kind == C.ACTION_CREATE_COMMENT:
+        return f"Comment on {payload.get('repo', 'repo')}#{payload.get('issue_number', '?')}"
+    if action.kind == C.ACTION_APPROVE_PR:
+        verb = "Accept & merge PR" if payload.get("merge", True) else "Approve PR"
+        return f"{verb} {payload.get('repo', 'repo')}#{payload.get('issue_number', '?')}"
+    if action.kind == C.ACTION_REJECT_PR:
+        verb = "Reject & close PR" if payload.get("close", True) else "Request changes on PR"
+        return f"{verb} {payload.get('repo', 'repo')}#{payload.get('issue_number', '?')}"
     if action.kind == C.ACTION_CREATE_TASK:
         return f"Create task: {payload.get('title', '')[:120]}"
+    if action.kind == C.ACTION_REMEMBER:
+        return f"Remember: {payload.get('subject', '')[:120]}"
     return f"{action.kind} ({action.risk} risk)"
