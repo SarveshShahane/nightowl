@@ -20,6 +20,7 @@ workflow definitions.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
@@ -30,7 +31,8 @@ from sqlalchemy.orm import Session
 from app.core import constants as C
 from app.core.config.settings import settings
 from app.core.control import kill_switch_active
-from app.db.models import Action, Event, User, Workflow
+from app.core.security.circuit_breaker import evaluate_circuit_breakers
+from app.db.models import Action, Approval, Event, User, Workflow
 from app.execution.engine import ExecutionEngine
 from app.intelligence.memory import MemoryService
 from app.intelligence.provider import CallBudget, ReasoningProvider, get_provider
@@ -139,7 +141,7 @@ class DbWorkflowRuntime:
 
         handlers = dict(definition.steps)
         budget = CallBudget(settings.llm_max_calls_per_workflow)
-        provider = get_provider(budget)
+        provider = get_provider(budget, user_id=user.id)
 
         engine = ExecutionEngine(db, user)
         memory = MemoryService(db, user)
@@ -155,7 +157,7 @@ class DbWorkflowRuntime:
 
         while executed < limit:
             # Kill switch: stop before the next external effect, always.
-            if kill_switch_active(user):
+            if kill_switch_active(user, db):
                 self._cancel(db, workflow, user, reason="kill switch active")
                 return workflow
 
@@ -185,6 +187,7 @@ class DbWorkflowRuntime:
                 workflow.status = C.WORKFLOW_FAILED
                 workflow.error = f"missing handler for step {name}"
                 db.flush()
+                evaluate_circuit_breakers(db, user, trigger="workflow_failed")
                 return workflow
 
             step["status"] = "running"
@@ -199,6 +202,11 @@ class DbWorkflowRuntime:
             db.flush()
             db.commit()  # checkpoint: a crash from here resumes at this step
 
+            if kill_switch_active(user, db):
+                self._cancel(db, workflow, user, reason="kill switch active")
+                db.commit()
+                return workflow
+
             ctx = StepContext(
                 db=db,
                 user=user,
@@ -211,6 +219,7 @@ class DbWorkflowRuntime:
                 data=dict(workflow.context or {}),
             )
 
+            step_started = time.monotonic()
             try:
                 outcome = handler(ctx)
             except Exception as exc:  # a broken step must not wedge the workflow
@@ -218,6 +227,12 @@ class DbWorkflowRuntime:
                 outcome = StepOutcome(
                     status=STEP_FAILED,
                     error=f"{type(exc).__name__}: {exc}",
+                )
+            elapsed = time.monotonic() - step_started
+            if elapsed > settings.workflow_step_timeout_seconds and outcome.status != STEP_FAILED:
+                outcome = StepOutcome(
+                    status=STEP_FAILED,
+                    error=f"step {name} timed out after {elapsed:.1f}s",
                 )
 
             executed += 1
@@ -249,6 +264,11 @@ class DbWorkflowRuntime:
             flag_modified(workflow, "steps")
             flag_modified(workflow, "context")
 
+            if kill_switch_active(user, db):
+                self._cancel(db, workflow, user, reason="kill switch active")
+                db.commit()
+                return workflow
+
             if outcome.status == STEP_BLOCKED:
                 workflow.status = C.WORKFLOW_AWAITING_APPROVAL
                 workflow.error = None
@@ -276,6 +296,7 @@ class DbWorkflowRuntime:
                     workflow_id=workflow.id,
                     severity="error",
                 )
+                evaluate_circuit_breakers(db, user, trigger="workflow_failed")
                 db.commit()
                 return workflow
 
@@ -303,12 +324,14 @@ class DbWorkflowRuntime:
             workflow_id=workflow.id,
             severity="error",
         )
+        evaluate_circuit_breakers(db, user, trigger="workflow_loop")
         return workflow
 
     # ------------------------------------------------------------------
     def _cancel(self, db: Session, workflow: Workflow, user: User, *, reason: str) -> None:
         workflow.status = C.WORKFLOW_CANCELLED
         workflow.error = reason
+        now = datetime.now(timezone.utc)
         cancelled = 0
         for action in db.query(Action).filter(
             Action.workflow_id == workflow.id,
@@ -317,6 +340,14 @@ class DbWorkflowRuntime:
             action.state = C.ACTION_CANCELLED
             action.error = reason
             cancelled += 1
+        for approval in db.query(Approval).filter(
+            Approval.workflow_id == workflow.id,
+            Approval.decision.is_(None),
+        ):
+            approval.decision = "cancelled"
+            approval.decided_by = "kill_switch"
+            approval.decided_at = now
+            approval.note = reason
         db.flush()
         audit.record(
             db,
