@@ -198,3 +198,42 @@ def test_attention_and_overview_endpoint_succeed(db, user):
     payload = response.json()
     assert payload["attention"]
     assert payload["stats"]["needs_attention"] == len(payload["attention"])
+
+
+def test_day_month_abbreviations_and_ist_timezone_hint():
+    now = datetime(2026, 11, 29, 18, 45, tzinfo=timezone.utc)  # Nov 30 00:15 IST
+    analysis = heuristic.analyze(
+        subject="Business Meeting",
+        body=(
+            "Please let me know your availability for a brief call or meeting "
+            "on 1 December 2026 at 9PM IST."
+        ),
+        sender="sarvesh@example.com",
+        now=now,
+        timezone="America/New_York",
+    )
+    assert analysis.intent == "meeting_request"
+    assert analysis.meeting is not None
+    assert analysis.meeting.timezone_hint == "Asia/Kolkata"
+    assert analysis.meeting.window is not None
+    # 1 Dec 2026 9:00 PM IST (+05:30) == 1 Dec 2026 15:30 UTC
+    assert analysis.meeting.window.start == datetime(2026, 12, 1, 15, 30, tzinfo=timezone.utc)
+
+    short_win = parse_window("Can we meet 1 dec 9pm?", now, "Asia/Kolkata")
+    assert short_win is not None
+    assert short_win.start == datetime(2026, 12, 1, 15, 30, tzinfo=timezone.utc)
+
+    # Even if outside 09:00-18:00 local working hours, explicit 9 PM slot is proposed for confirmation.
+    slots = find_slots(
+        now=now,
+        timezone_name="Asia/Kolkata",
+        working_hours_start="09:00",
+        working_hours_end="18:00",
+        duration_minutes=45,
+        preferred_window=(short_win.start, short_win.end),
+        limit=3,
+    )
+    assert slots
+    assert slots[0].starts_at == datetime(2026, 12, 1, 15, 30, tzinfo=timezone.utc)
+    assert "outside_working_hours" in slots[0].reasons
+
