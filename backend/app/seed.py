@@ -108,19 +108,29 @@ def seed(db: Session) -> User:
     db.flush()
 
     # ---- integrations ----------------------------------------------------
+    google_status = (
+        C.INTEGRATION_DISCONNECTED
+        if settings.integration_mode == "live"
+        else C.INTEGRATION_CONNECTED
+    )
+    google_note = (
+        "Connect your Google account via OAuth to enable live Gmail & Calendar."
+        if settings.integration_mode == "live"
+        else None
+    )
     for provider, account, status, note, scopes in [
         (
             "gmail",
             user.email,
-            C.INTEGRATION_CONNECTED,
-            None,
-            ["gmail.readonly", "gmail.send", "gmail.modify"],
+            google_status,
+            google_note,
+            ["gmail.readonly", "gmail.send"],
         ),
         (
             "google_calendar",
             user.email,
-            C.INTEGRATION_CONNECTED,
-            None,
+            google_status,
+            google_note,
             ["calendar.events", "calendar.readonly"],
         ),
         (
@@ -691,6 +701,7 @@ def seed(db: Session) -> User:
                 processing_status=status,
                 attempts=1,
                 processed_at=_days_ago(days),
+                created_at=_days_ago(days),
                 idempotency_key=f"gmail:email.received:seed-event-{index}",
             )
         )

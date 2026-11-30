@@ -61,6 +61,7 @@ class Integration(Base):
     mode: Mapped[str] = mapped_column(String(10), default="mock")
     # Refresh tokens are encrypted at rest (see core/security/crypto.py).
     encrypted_refresh_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sync_cursor: Mapped[str | None] = mapped_column(String(120), nullable=True)
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     health_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     connected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -105,6 +106,7 @@ class Conversation(Base):
     project_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
     state: Mapped[str] = mapped_column(String(20), default="pending")
     participant_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    thread_keys: Mapped[list[str]] = mapped_column(JSON, default=list)
     sources: Mapped[list[str]] = mapped_column(JSON, default=list)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     open_question: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -203,6 +205,8 @@ class Commitment(Base):
     source_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     verification_condition: Mapped[str | None] = mapped_column(String(120), nullable=True)
     reminder_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_nudged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    nudge_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -84,3 +84,24 @@ def create_schema() -> None:
     from app.db import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    _ensure_schema_columns()
+
+
+def _ensure_schema_columns() -> None:
+    """Safely add additive columns when booting against an existing local DB."""
+    inspector = inspect(engine)
+    table_names = set(inspector.get_table_names())
+    is_pg = settings.is_postgres
+    additive: list[tuple[str, str, str]] = [
+        ("conversations", "thread_keys", "JSONB DEFAULT '[]'::jsonb" if is_pg else "JSON DEFAULT '[]'"),
+        ("commitments", "last_nudged_at", "TIMESTAMPTZ" if is_pg else "DATETIME"),
+        ("commitments", "nudge_count", "INTEGER DEFAULT 0" if is_pg else "INTEGER DEFAULT 0"),
+        ("integrations", "sync_cursor", "VARCHAR(120)"),
+    ]
+    with engine.begin() as conn:
+        for table, column, ddl in additive:
+            if table not in table_names:
+                continue
+            existing = {col["name"] for col in inspector.get_columns(table)}
+            if column not in existing:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
