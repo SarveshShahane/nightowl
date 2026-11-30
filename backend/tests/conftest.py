@@ -14,6 +14,22 @@ os.environ["DATABASE_URL"] = "sqlite:///./test_nightowl.db"
 os.environ["LLM_PROVIDER"] = "heuristic"
 os.environ["AUTONOMY_CEILING"] = "conditional"
 os.environ["INTEGRATION_MODE"] = "mock"
+# Isolate automated tests from developer credentials in backend/app/.env
+for _secret_key in (
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GROQ_API_KEY",
+    "LLM_API_KEY",
+    "SLACK_CLIENT_ID",
+    "SLACK_CLIENT_SECRET",
+    "SLACK_BOT_TOKEN",
+    "SLACK_USER_TOKEN",
+    "SLACK_APP_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "GITHUB_TOKEN",
+    "GITHUB_WEBHOOK_SECRET",
+):
+    os.environ[_secret_key] = ""
 
 import pytest
 from sqlalchemy import delete
@@ -34,13 +50,23 @@ def _schema():
         TEST_DB.unlink()
 
 
+@pytest.fixture(autouse=True)
+def _reset_runtime_controls():
+    from app.core.config.settings import settings
+    from app.core.control import CancellationRegistry
+
+    settings.kill_switch = False
+    CancellationRegistry.clear_all()
+    yield
+    settings.kill_switch = False
+    CancellationRegistry.clear_all()
+
+
 @pytest.fixture()
 def db():
     """A clean database for every test."""
-    from app.core.config.settings import settings
     from app.integrations.mock import MockProviderState
 
-    settings.kill_switch = False
     MockProviderState.clear_all()
 
     with SessionLocal() as session:
