@@ -23,7 +23,19 @@ const MOBILE_NAV: { id: ViewId; label: string; icon: typeof LayoutDashboard }[] 
 ];
 
 export default function App() {
-  const [view, setView] = useState<ViewId>("overview");
+  const initialView = (() => {
+    const param = new URLSearchParams(window.location.search).get("view");
+    const allowed: ViewId[] = [
+      "overview",
+      "communications",
+      "calendar",
+      "tasks",
+      "memory",
+      "activity",
+    ];
+    return param && allowed.includes(param as ViewId) ? (param as ViewId) : "overview";
+  })();
+  const [view, setView] = useState<ViewId>(initialView);
   const [pulse, setPulse] = useState(0);
   const [simulateOpen, setSimulateOpen] = useState(false);
 

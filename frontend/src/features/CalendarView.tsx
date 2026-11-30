@@ -1,16 +1,53 @@
 import { useState } from "react";
-import { CalendarPlus, ChevronDown, Clock, Coffee, ShieldCheck, Sparkles, Target } from "lucide-react";
-import { api, type Meeting } from "../services/api";
+import {
+  CalendarPlus,
+  ChevronDown,
+  Clock,
+  Coffee,
+  FileText,
+  Loader2,
+  ShieldCheck,
+  Sparkles,
+  Target,
+} from "lucide-react";
+import { api, type Meeting, type TranscriptIngestResponse } from "../services/api";
 import { useApi } from "../lib/useApi";
 import { cx, dayKey, formatDay, formatTime, titleCase } from "../lib/format";
 import { Badge, Empty, ErrorState, Loading, Panel, SectionHeader } from "../components/ui";
 
 export function CalendarView({ pulse }: { pulse: number }) {
   const { data, loading, error, reload } = useApi(api.calendar, [pulse]);
+  const [adhocOpen, setAdhocOpen] = useState(false);
+  const [adhocTitle, setAdhocTitle] = useState("");
+  const [adhocNotes, setAdhocNotes] = useState("");
+  const [adhocBusy, setAdhocBusy] = useState(false);
+  const [adhocOutcome, setAdhocOutcome] = useState<TranscriptIngestResponse | null>(null);
+  const [adhocError, setAdhocError] = useState<string | null>(null);
 
   if (loading && !data) return <Loading label="Reading your calendar" />;
   if (error) return <ErrorState message={error} onRetry={() => void reload()} />;
   if (!data) return null;
+
+  async function submitAdhoc() {
+    if (!adhocNotes.trim()) return;
+    setAdhocBusy(true);
+    setAdhocError(null);
+    setAdhocOutcome(null);
+    try {
+      const res = await api.ingestMeetingTranscript(null, {
+        title: adhocTitle.trim() || "Meeting notes",
+        transcript: adhocNotes,
+      });
+      setAdhocOutcome(res);
+      setAdhocNotes("");
+      setAdhocTitle("");
+      await reload(true);
+    } catch (err) {
+      setAdhocError(err instanceof Error ? err.message : "Failed to process transcript");
+    } finally {
+      setAdhocBusy(false);
+    }
+  }
 
   const grouped = data.meetings.reduce<Record<string, Meeting[]>>((acc, meeting) => {
     const key = dayKey(meeting.starts_at);
@@ -25,8 +62,47 @@ export function CalendarView({ pulse }: { pulse: number }) {
           <SectionHeader
             title="Schedule"
             subtitle={`Working hours ${data.working_hours.start}–${data.working_hours.end} · ${data.timezone}`}
-            action={<Badge tone="info">{data.meetings.length} meetings</Badge>}
+            action={
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setAdhocOpen((v) => !v)}
+                  className="btn-ghost !px-2.5 !py-1 text-[11px]"
+                >
+                  <FileText className="h-3 w-3" />
+                  Log notes
+                </button>
+                <Badge tone="info">{data.meetings.length} meetings</Badge>
+              </div>
+            }
           />
+          {adhocOpen && (
+            <div className="mt-4 space-y-2 rounded-xl border border-white/[0.08] bg-ink-950/60 p-3.5">
+              <p className="label">Post-meeting notes or transcript</p>
+              <input
+                value={adhocTitle}
+                onChange={(e) => setAdhocTitle(e.target.value)}
+                placeholder="Meeting title (e.g. API Sync)"
+                className="w-full rounded-lg border border-white/10 bg-ink-950 px-3 py-1.5 text-[12px] text-mist-100 placeholder:text-mist-600"
+              />
+              <textarea
+                value={adhocNotes}
+                onChange={(e) => setAdhocNotes(e.target.value)}
+                rows={4}
+                placeholder="Paste notes or speaker transcript… e.g.&#10;Priya: I'll send the API schema by Wednesday.&#10;Decision: Launch OAuth on Dec 10."
+                className="w-full rounded-lg border border-white/10 bg-ink-950 px-3 py-2 text-[12px] text-mist-200 placeholder:text-mist-600"
+              />
+              <button
+                onClick={() => void submitAdhoc()}
+                disabled={adhocBusy || !adhocNotes.trim()}
+                className="btn-primary !px-3 !py-1.5 text-[11.5px]"
+              >
+                {adhocBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <FileText className="h-3 w-3" />}
+                Extract decisions &amp; tasks
+              </button>
+              {adhocError && <p className="text-[11.5px] text-rose-400">{adhocError}</p>}
+              {adhocOutcome && <p className="text-[11.5px] text-sage-400">{adhocOutcome.summary}</p>}
+            </div>
+          )}
           <div className="mt-5 space-y-5">
             {Object.keys(grouped).length === 0 && <Empty title="Nothing on the calendar" />}
             {Object.entries(grouped).map(([key, meetings]) => (
@@ -34,7 +110,7 @@ export function CalendarView({ pulse }: { pulse: number }) {
                 <p className="label mb-2">{key === "unscheduled" ? "Unscheduled" : formatDay(meetings[0].starts_at)}</p>
                 <div className="space-y-2">
                   {meetings.map((meeting) => (
-                    <MeetingRow key={meeting.id} meeting={meeting} />
+                    <MeetingRow key={meeting.id} meeting={meeting} onReload={() => void reload(true)} />
                   ))}
                 </div>
               </div>
@@ -133,16 +209,47 @@ export function CalendarView({ pulse }: { pulse: number }) {
   );
 }
 
-function MeetingRow({ meeting }: { meeting: Meeting }) {
+function MeetingRow({ meeting, onReload }: { meeting: Meeting; onReload: () => void }) {
   const [open, setOpen] = useState(false);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [outcomeMsg, setOutcomeMsg] = useState<string | null>(null);
+  const [outcomeErr, setOutcomeErr] = useState<string | null>(null);
+
   const briefing = meeting.briefing as {
     objective?: string;
     open_items?: string[];
     pending_commitments?: string[];
     context?: string[];
     prior_decisions?: string[];
+    outcomes?: {
+      decisions?: string[];
+      commitments?: string[];
+      tasks?: string[];
+    };
   };
-  const hasBriefing = Boolean(briefing && (briefing.objective || briefing.open_items?.length));
+  const hasBriefing = Boolean(
+    briefing && (briefing.objective || briefing.open_items?.length || briefing.outcomes),
+  );
+
+  async function submitTranscript() {
+    if (!transcript.trim()) return;
+    setBusy(true);
+    setOutcomeErr(null);
+    setOutcomeMsg(null);
+    try {
+      const res = await api.ingestMeetingTranscript(meeting.id, { transcript });
+      setOutcomeMsg(res.summary);
+      setTranscript("");
+      setTranscriptOpen(false);
+      onReload();
+    } catch (err) {
+      setOutcomeErr(err instanceof Error ? err.message : "Could not process transcript");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   return (
     <div className="overflow-hidden rounded-xl border border-white/[0.06] bg-white/[0.02]">
@@ -172,7 +279,7 @@ function MeetingRow({ meeting }: { meeting: Meeting }) {
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <Badge tone={meeting.status === "scheduled" ? "low" : "info"}>{titleCase(meeting.status)}</Badge>
-          {hasBriefing && <ChevronDown className={cx("h-4 w-4 text-mist-500 transition-transform", open && "rotate-180")} />}
+          <ChevronDown className={cx("h-4 w-4 text-mist-500 transition-transform", open && "rotate-180")} />
         </div>
       </button>
 
@@ -222,6 +329,60 @@ function MeetingRow({ meeting }: { meeting: Meeting }) {
               </ul>
             </div>
           )}
+
+          {briefing.outcomes && (
+            <div className="mt-3 space-y-1.5 rounded-lg border border-sage-400/20 bg-sage-400/[0.04] px-3 py-2.5">
+              <p className="label text-sage-300">Post-meeting outcomes</p>
+              {briefing.outcomes.decisions && briefing.outcomes.decisions.length > 0 && (
+                <p className="text-[11.5px] text-mist-200">
+                  <strong>Decisions:</strong> {briefing.outcomes.decisions.join("; ")}
+                </p>
+              )}
+              {briefing.outcomes.commitments && briefing.outcomes.commitments.length > 0 && (
+                <p className="text-[11.5px] text-mist-200">
+                  <strong>Commitments:</strong> {briefing.outcomes.commitments.join("; ")}
+                </p>
+              )}
+              {briefing.outcomes.tasks && briefing.outcomes.tasks.length > 0 && (
+                <p className="text-[11.5px] text-mist-200">
+                  <strong>Tasks:</strong> {briefing.outcomes.tasks.join("; ")}
+                </p>
+              )}
+            </div>
+          )}
+
+          <div className="mt-3 border-t border-white/[0.05] pt-2.5">
+            <button
+              type="button"
+              onClick={() => setTranscriptOpen((v) => !v)}
+              className="btn-ghost !px-2.5 !py-1 text-[11px]"
+            >
+              <FileText className="h-3 w-3" />
+              {transcriptOpen ? "Hide notes form" : "Add notes / transcript"}
+            </button>
+            {outcomeMsg && <p className="mt-1.5 text-[11.5px] text-sage-400">{outcomeMsg}</p>}
+            {outcomeErr && <p className="mt-1.5 text-[11.5px] text-rose-400">{outcomeErr}</p>}
+            {transcriptOpen && (
+              <div className="mt-2 space-y-2">
+                <textarea
+                  value={transcript}
+                  onChange={(e) => setTranscript(e.target.value)}
+                  rows={3}
+                  placeholder="Paste meeting notes or speaker transcript to extract decisions, commitments, and follow-up tasks…"
+                  className="w-full rounded-lg border border-white/10 bg-ink-950 px-2.5 py-2 text-[12px] text-mist-200 placeholder:text-mist-600"
+                />
+                <button
+                  type="button"
+                  onClick={() => void submitTranscript()}
+                  disabled={busy || !transcript.trim()}
+                  className="btn-primary !px-3 !py-1.5 text-[11.5px]"
+                >
+                  {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <FileText className="h-3 w-3" />}
+                  Process transcript
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

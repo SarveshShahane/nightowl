@@ -60,6 +60,16 @@ export function Tasks({ pulse }: { pulse: number }) {
     }
   }
 
+  async function followUp(commitment: Commitment) {
+    setBusy(commitment.id);
+    try {
+      await api.followUpCommitment(commitment.id);
+      await commitmentsApi.reload(true);
+    } finally {
+      setBusy(null);
+    }
+  }
+
   const openCount = tasks.filter((task) => !["done", "cancelled"].includes(task.status)).length;
   const blockedCount = tasks.filter((task) => task.status === "blocked").length;
 
@@ -80,6 +90,7 @@ export function Tasks({ pulse }: { pulse: number }) {
           items={owedToYou}
           busy={busy}
           onStatus={setCommitment}
+          onFollowUp={followUp}
           tone="sky"
         />
       </div>
@@ -181,6 +192,7 @@ function CommitmentColumn({
   items,
   busy,
   onStatus,
+  onFollowUp,
   tone,
 }: {
   title: string;
@@ -188,6 +200,7 @@ function CommitmentColumn({
   items: Commitment[];
   busy: string | null;
   onStatus: (commitment: Commitment, status: string) => Promise<void>;
+  onFollowUp?: (commitment: Commitment) => Promise<void>;
   tone: "owl" | "sky";
 }) {
   return (
@@ -243,7 +256,7 @@ function CommitmentColumn({
                 </button>
                 {commitment.direction === "owed_to_user" && (
                   <button
-                    onClick={() => void onStatus(commitment, "pending")}
+                    onClick={() => void (onFollowUp ? onFollowUp(commitment) : onStatus(commitment, "pending"))}
                     disabled={busy === commitment.id}
                     className="btn-ghost !px-2.5 !py-1.5 text-[11px]"
                   >

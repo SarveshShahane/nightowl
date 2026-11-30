@@ -60,7 +60,10 @@ export function relativeTime(value?: string | null) {
 export function dayKey(value?: string | null) {
   const date = parseDate(value);
   if (!date) return "unscheduled";
-  return date.toISOString().slice(0, 10);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
 }
 
 export function isSameDay(a: Date, b: Date) {

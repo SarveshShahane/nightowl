@@ -91,8 +91,20 @@ export function Activity({ pulse }: { pulse: number }) {
   }, [pulse]);
 
   const [busy, setBusy] = useState<string | null>(null);
-  const [note, setNote] = useState("");
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, Record<string, string>>>({});
   const [filter, setFilter] = useState<string>("");
+  const [googleNotice, setGoogleNotice] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("google") === "connected") {
+      return "Google account connected (Gmail & Google Calendar live).";
+    }
+    if (params.get("slack") === "connected") {
+      return "Slack workspace connected live.";
+    }
+    const err = params.get("google_error") || params.get("slack_error");
+    return err ? `OAuth error: ${err}` : null;
+  });
 
   if (loading && !data) return <Loading label="Loading control plane" />;
   if (error) return <ErrorState message={error} onRetry={() => void reload()} />;
@@ -105,12 +117,32 @@ export function Activity({ pulse }: { pulse: number }) {
   async function decide(approval: Approval, approved: boolean) {
     setBusy(approval.id);
     try {
-      await api.decide(approval.id, approved, note || undefined);
-      setNote("");
+      const edited = approved ? drafts[approval.id] : undefined;
+      await api.decide(approval.id, approved, notes[approval.id] || undefined, edited);
+      setNotes((prev) => {
+        const next = { ...prev };
+        delete next[approval.id];
+        return next;
+      });
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[approval.id];
+        return next;
+      });
       await reload(true);
     } finally {
       setBusy(null);
     }
+  }
+
+  function updateDraftField(approval: Approval, field: string, value: string) {
+    setDrafts((prev) => ({
+      ...prev,
+      [approval.id]: {
+        ...(prev[approval.id] ?? {}),
+        [field]: value,
+      },
+    }));
   }
 
   async function toggleKillSwitch(active: boolean) {
@@ -136,12 +168,93 @@ export function Activity({ pulse }: { pulse: number }) {
   async function reconnect(provider: string) {
     setBusy(provider);
     try {
-      await api.reconnect(provider);
+      const updated = await api.reconnect(provider);
+      setGoogleNotice(`${updated.label} connected (${updated.account}).`);
+      await reload(true);
+    } catch (err) {
+      setGoogleNotice(err instanceof Error ? err.message : `Reconnect failed for ${provider}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function syncSlack() {
+    setBusy("slack-sync");
+    try {
+      const res = await api.slackSync();
+      setGoogleNotice(
+        res.warning
+          ? res.warning
+          : `Synced Slack (${res.team}: ${res.channels_checked} channels, ${res.fetched} messages checked, ${res.new_events} new events, ${res.processed} processed).`,
+      );
+      await reload(true);
+    } catch (err) {
+      setGoogleNotice(err instanceof Error ? err.message : "Slack sync failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function syncGithub() {
+    setBusy("github-sync");
+    try {
+      const res = await api.githubSync();
+      setGoogleNotice(
+        `Synced GitHub (${res.account ?? "live"}: ${res.fetched} items checked, ${res.new_events} new events, ${res.processed} processed).`,
+      );
+      await reload(true);
+    } catch (err) {
+      setGoogleNotice(err instanceof Error ? err.message : "GitHub sync failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function connectGoogle() {
+    setBusy("google-connect");
+    try {
+      const { auth_url } = await api.googleConnectUrl();
+      window.location.href = auth_url;
+    } catch (err) {
+      setGoogleNotice(err instanceof Error ? err.message : "Could not start Google OAuth");
+      setBusy(null);
+    }
+  }
+
+  async function syncGoogle() {
+    setBusy("google-sync");
+    try {
+      const res = await api.googleSync();
+      const skippedPart = res.skipped ? `, ${res.skipped} filtered` : "";
+      setGoogleNotice(
+        `Synced Google inbox (${res.fetched} checked${skippedPart}, ${res.new_events} new events, ${res.processed} processed).`,
+      );
+      await reload(true);
+    } catch (err) {
+      setGoogleNotice(err instanceof Error ? err.message : "Google sync failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function disconnectGoogle() {
+    setBusy("google-disconnect");
+    try {
+      await api.googleDisconnect();
+      setGoogleNotice("Google account disconnected.");
       await reload(true);
     } finally {
       setBusy(null);
     }
   }
+
+  const googleRows = data.integrations.integrations.filter((i) =>
+    ["gmail", "google_calendar"].includes(i.provider),
+  );
+  const googleLive = googleRows.some((i) => i.mode === "live");
+  const googleConnected = googleRows.every((i) => i.status === "connected");
+  const slackConn = data.integrations.integrations.find((i) => i.provider === "slack");
+  const githubConn = data.integrations.integrations.find((i) => i.provider === "github");
 
   async function resume(workflow: Workflow) {
     setBusy(workflow.id);
@@ -190,15 +303,88 @@ export function Activity({ pulse }: { pulse: number }) {
 
                 <ReasonList reasons={approval.rationale} />
 
-                {approval.action?.payload?.body ? (
-                  <pre className="mt-3 max-h-40 overflow-y-auto whitespace-pre-wrap rounded-lg border border-white/[0.06] bg-ink-950/60 p-3 font-sans text-[11.5px] leading-relaxed text-mist-300">
-                    {String(approval.action?.payload?.body)}
-                  </pre>
-                ) : null}
+                {approval.action && (() => {
+                  const payload = approval.action.payload ?? {};
+                  const titleKey =
+                    typeof payload.subject === "string"
+                      ? "subject"
+                      : typeof payload.title === "string"
+                        ? "title"
+                        : null;
+                  const bodyKey =
+                    typeof payload.body === "string"
+                      ? "body"
+                      : typeof payload.description === "string"
+                        ? "description"
+                        : typeof payload.text === "string"
+                          ? "text"
+                          : null;
+                  if (!titleKey && !bodyKey) return null;
+
+                  const draft = drafts[approval.id] ?? {};
+                  const currentTitle = titleKey ? (draft[titleKey] ?? String(payload[titleKey] ?? "")) : "";
+                  const currentBody = bodyKey ? (draft[bodyKey] ?? String(payload[bodyKey] ?? "")) : "";
+                  const hasEdits =
+                    (titleKey && draft[titleKey] !== undefined && draft[titleKey] !== String(payload[titleKey] ?? "")) ||
+                    (bodyKey && draft[bodyKey] !== undefined && draft[bodyKey] !== String(payload[bodyKey] ?? ""));
+
+                  return (
+                    <div className="mt-3 space-y-2 rounded-lg border border-white/[0.08] bg-ink-950/60 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] uppercase tracking-wider text-mist-400">
+                          Editable draft
+                        </span>
+                        {hasEdits && (
+                          <div className="flex items-center gap-2">
+                            <Badge tone="high">edited</Badge>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[approval.id];
+                                  return next;
+                                })
+                              }
+                              className="text-[10.5px] text-mist-400 underline hover:text-mist-200"
+                            >
+                              Reset
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {Array.isArray(payload.to) && payload.to.length > 0 && (
+                        <p className="text-[11px] text-mist-500">
+                          To: <span className="text-mist-300">{payload.to.join(", ")}</span>
+                        </p>
+                      )}
+                      {titleKey && (
+                        <input
+                          value={currentTitle}
+                          onChange={(e) => updateDraftField(approval, titleKey, e.target.value)}
+                          placeholder={titleKey === "subject" ? "Email subject" : "Title"}
+                          aria-label={titleKey}
+                          className="w-full rounded-lg border border-white/10 bg-ink-950 px-2.5 py-1.5 text-[12px] font-medium text-mist-100 placeholder:text-mist-600 focus:border-owl-400/50 focus:outline-none"
+                        />
+                      )}
+                      {bodyKey && (
+                        <textarea
+                          value={currentBody}
+                          onChange={(e) => updateDraftField(approval, bodyKey, e.target.value)}
+                          rows={4}
+                          aria-label={bodyKey}
+                          className="w-full resize-y rounded-lg border border-white/10 bg-ink-950 px-2.5 py-2 font-sans text-[12px] leading-relaxed text-mist-200 placeholder:text-mist-600 focus:border-owl-400/50 focus:outline-none"
+                        />
+                      )}
+                    </div>
+                  );
+                })()}
 
                 <input
-                  value={note}
-                  onChange={(event) => setNote(event.target.value)}
+                  value={notes[approval.id] ?? ""}
+                  onChange={(event) =>
+                    setNotes((prev) => ({ ...prev, [approval.id]: event.target.value }))
+                  }
                   placeholder="Optional note for the audit trail…"
                   className="mt-3 w-full rounded-lg border border-white/10 bg-ink-950 px-3 py-2 text-[12px] text-mist-200 placeholder:text-mist-600"
                 />
@@ -309,7 +495,81 @@ export function Activity({ pulse }: { pulse: number }) {
           <SectionHeader
             title="Connected integrations"
             subtitle="Minimum scopes. Health is monitored, degradation is visible."
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                {googleLive && !googleConnected && (
+                  <button
+                    onClick={() => void connectGoogle()}
+                    disabled={busy === "google-connect"}
+                    className="btn-primary !px-2.5 !py-1.5 text-[11px]"
+                  >
+                    {busy === "google-connect" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Plug className="h-3 w-3" />
+                    )}
+                    Connect Google
+                  </button>
+                )}
+                {googleLive && googleConnected && (
+                  <>
+                    <button
+                      onClick={() => void syncGoogle()}
+                      disabled={busy === "google-sync"}
+                      className="btn-ghost !px-2.5 !py-1.5 text-[11px]"
+                    >
+                      {busy === "google-sync" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-3 w-3" />
+                      )}
+                      Sync Inbox
+                    </button>
+                    <button
+                      onClick={() => void disconnectGoogle()}
+                      disabled={busy === "google-disconnect"}
+                      className="btn-ghost !px-2.5 !py-1.5 text-[11px] text-mist-400"
+                    >
+                      Disconnect
+                    </button>
+                  </>
+                )}
+                {slackConn?.mode === "live" && slackConn.status === "connected" && (
+                  <button
+                    onClick={() => void syncSlack()}
+                    disabled={busy === "slack-sync"}
+                    className="btn-ghost !px-2.5 !py-1.5 text-[11px]"
+                  >
+                    {busy === "slack-sync" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3 w-3" />
+                    )}
+                    Sync Slack
+                  </button>
+                )}
+                {githubConn?.mode === "live" && githubConn.status === "connected" && (
+                  <button
+                    onClick={() => void syncGithub()}
+                    disabled={busy === "github-sync"}
+                    className="btn-ghost !px-2.5 !py-1.5 text-[11px]"
+                  >
+                    {busy === "github-sync" ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RotateCcw className="h-3 w-3" />
+                    )}
+                    Sync GitHub
+                  </button>
+                )}
+              </div>
+            }
           />
+          {googleNotice && (
+            <div className="mt-3 rounded-lg border border-sky-400/20 bg-sky-400/10 px-3 py-2 text-[11.5px] text-sky-200">
+              {googleNotice}
+            </div>
+          )}
           <div className="mt-4 space-y-2.5">
             {data.integrations.integrations.map((integration) => (
               <div

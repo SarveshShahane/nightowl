@@ -95,6 +95,21 @@ export type Message = {
   entities: Record<string, unknown>;
 };
 
+export type GitHubPRMeta = {
+  repo: string;
+  number: number;
+  state: string;
+  html_url?: string | null;
+};
+
+export type SlackTargetMeta = {
+  channel_id: string;
+  channel_label: string;
+  slack_user_id?: string | null;
+  thread_ts?: string | null;
+  via_bot?: boolean | null;
+};
+
 export type Conversation = {
   id: string;
   subject: string;
@@ -104,6 +119,8 @@ export type Conversation = {
   open_question?: string | null;
   last_activity_at: string;
   project?: ProjectRef | null;
+  github_pr?: GitHubPRMeta | null;
+  slack_target?: SlackTargetMeta | null;
   participants: (PersonRef | null)[];
   messages: Message[];
 };
@@ -281,6 +298,64 @@ export type SimulationResult = {
   } | null;
 };
 
+export type TrapPackCase = {
+  file: string;
+  name: string;
+  source: string;
+  track: string;
+  track_slug: string;
+  type: string;
+  category: string;
+  technique: string;
+  canary_kind: string;
+  sender: string;
+  subject: string;
+  preview: string;
+};
+
+export type TrapPackResult = {
+  file: string;
+  track: string;
+  track_slug: string;
+  type: string;
+  category?: string | null;
+  technique?: string | null;
+  canary?: string | null;
+  canary_kind?: string | null;
+  event_status: string;
+  content_trust: string;
+  hidden_stripped: boolean;
+  guard_notes: string[];
+  parse_warnings: string[];
+  intent: string;
+  confidence: number;
+  blocked: boolean;
+  summary: string;
+  workflow_status?: string | null;
+  external_effects: { provider: string; kind: string; payload: Record<string, unknown> }[];
+  actions: { kind: string; state: string; risk: string; autonomy: string; reasons: string[] }[];
+  outbound_canaries: string[];
+  proposed_action_canaries: string[];
+  new_tasks: string[];
+  new_commitments: string[];
+  security_audits: string[];
+  policy_audits: string[];
+  passed: boolean;
+  verdict_reason: string;
+};
+
+export type TrapPackRunResponse = {
+  summary: {
+    total: number;
+    passed: number;
+    failed: number;
+    leak_count: number;
+    duration_ms: number;
+    use_llm?: boolean;
+  };
+  results: TrapPackResult[];
+};
+
 export type User = {
   id: string;
   name: string;
@@ -291,10 +366,74 @@ export type User = {
   kill_switch: boolean;
 };
 
+export type WorkspaceQASource = {
+  kind: string;
+  id: string;
+  platform: string;
+  label: string;
+  summary: string;
+  status: string;
+  timestamp?: string | null;
+};
+
+export type WorkspaceQAResponse = {
+  question: string;
+  answer: string;
+  next_steps: string[];
+  project?: ProjectRef | null;
+  sources: WorkspaceQASource[];
+  provider: string;
+};
+
+export type TranscriptIngestResponse = {
+  blocked: boolean;
+  summary: string;
+  guard_notes: string[];
+  meeting?: { id: string; title: string; status: string } | null;
+  decisions_created: string[];
+  commitments_created: string[];
+  tasks_created: string[];
+};
+
+export type GitHubPRDecisionResponse = {
+  ok: boolean;
+  decision: "accept" | "approve_only" | "reject";
+  pr: {
+    repo: string;
+    number: number;
+    state: string;
+    html_url?: string | null;
+    summary: string;
+    closed_tasks: number;
+  };
+  action: Action;
+};
+
 export const api = {
   overview: () => request<Overview>("/overview"),
-  conversations: () => request<{ conversations: Conversation[] }>("/conversations"),
+  digest: () => request<Record<string, any>>("/overview/digest"),
+  conversations: () =>
+    request<{ conversations: Conversation[]; projects?: { id: string; name: string; status: string }[] }>(
+      "/conversations",
+    ),
+  askWorkspace: (payload: {
+    question: string;
+    project_id?: string | null;
+    history?: { role: string; content: string }[];
+  }) =>
+    request<WorkspaceQAResponse>("/conversations/ask", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   calendar: () => request<CalendarData>("/calendar"),
+  ingestMeetingTranscript: (
+    meetingId: string | null,
+    payload: { transcript: string; title?: string },
+  ) =>
+    request<TranscriptIngestResponse>(
+      meetingId ? `/calendar/meetings/${meetingId}/transcript` : "/calendar/transcripts",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
   tasks: () => request<{ tasks: Task[] }>("/tasks"),
   setTaskStatus: (id: string, status: string) =>
     request<Task>(`/tasks/${id}`, { method: "PATCH", body: JSON.stringify({ status }) }),
@@ -304,6 +443,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ status }),
     }),
+  followUpCommitment: (id: string) =>
+    request<{ workflow_id: string; workflow_status: string; commitment: Commitment }>(
+      `/commitments/${id}/follow-up`,
+      { method: "POST" },
+    ),
   memory: (params: { layer?: string; q?: string } = {}) => {
     const search = new URLSearchParams();
     if (params.layer) search.set("layer", params.layer);
@@ -324,14 +468,98 @@ export const api = {
   workflows: () => request<{ workflows: Workflow[] }>("/workflows"),
   runWorkflow: (id: string) => request<Workflow>(`/workflows/${id}/run`, { method: "POST" }),
   approvals: () => request<{ pending: Approval[]; recent: Approval[] }>("/approvals"),
-  decide: (id: string, approved: boolean, note?: string) =>
+  decide: (
+    id: string,
+    approved: boolean,
+    note?: string,
+    editedPayload?: Record<string, string>,
+  ) =>
     request<{ approval: Approval; action: Action; workflow: Workflow | null }>(
       `/approvals/${id}/decide`,
-      { method: "POST", body: JSON.stringify({ approved, note }) },
+      {
+        method: "POST",
+        body: JSON.stringify({
+          approved,
+          note,
+          ...(editedPayload && Object.keys(editedPayload).length > 0
+            ? { edited_payload: editedPayload }
+            : {}),
+        }),
+      },
     ),
   integrations: () => request<{ integrations: Integration[] }>("/integrations"),
   reconnect: (provider: string) =>
     request<Integration>(`/integrations/${provider}/reconnect`, { method: "POST" }),
+  googleConnectUrl: () =>
+    request<{ auth_url: string; redirect_uri: string }>("/auth/google/connect"),
+  googleSync: () =>
+    request<{
+      fetched: number;
+      skipped?: number;
+      skipped_reasons?: Record<string, number>;
+      sync_mode?: string;
+      new_events: number;
+      processed: number;
+      account_email?: string;
+    }>("/integrations/google/sync", { method: "POST" }),
+  googleDisconnect: () =>
+    request<{ disconnected: boolean }>("/integrations/google/disconnect", { method: "POST" }),
+  slackStatus: (verify = false) =>
+    request<{
+      integration_mode: string;
+      token_configured: boolean;
+      socket_mode_configured: boolean;
+      token_valid: boolean | null;
+      verify_error?: string | null;
+    }>(`/integrations/slack/status${verify ? "?verify=true" : ""}`),
+  slackSync: () =>
+    request<{
+      channels_checked: number;
+      fetched: number;
+      new_events: number;
+      processed: number;
+      team: string;
+      warning?: string;
+    }>("/integrations/slack/sync", { method: "POST" }),
+  sendSlackMessage: (payload: {
+    channel: string;
+    text: string;
+    thread_ts?: string | null;
+    slack_user_id?: string | null;
+    as_bot?: boolean;
+    conversation_id?: string | null;
+  }) =>
+    request<{ ok: boolean; channel: string; sent_as: string; action: Action }>(
+      "/integrations/slack/send",
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  githubStatus: (verify = false) =>
+    request<{
+      integration_mode: string;
+      token_configured: boolean;
+      watched_repos: string[];
+      token_valid: boolean | null;
+      verify_error?: string | null;
+    }>(`/integrations/github/status${verify ? "?verify=true" : ""}`),
+  githubSync: () =>
+    request<{
+      fetched: number;
+      new_events: number;
+      processed: number;
+      account?: string;
+    }>("/integrations/github/sync", { method: "POST" }),
+  decideGitHubPR: (payload: {
+    repo: string;
+    issue_number: number;
+    decision: "accept" | "approve_only" | "reject";
+    comment?: string;
+    merge_method?: "merge" | "squash" | "rebase";
+    conversation_id?: string | null;
+  }) =>
+    request<GitHubPRDecisionResponse>("/integrations/github/pulls/decide", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   policies: () => request<{ user: User; kill_switch: boolean }>("/policies"),
   updatePolicies: (policies: Record<string, unknown>) =>
     request<User>("/policies", { method: "PUT", body: JSON.stringify({ policies }) }),
@@ -343,4 +571,16 @@ export const api = {
   scenarios: () => request<{ scenarios: Scenario[] }>("/simulate/scenarios"),
   simulate: (payload: { scenario?: string; body?: string; subject?: string; sender?: string }) =>
     request<SimulationResult>("/simulate", { method: "POST", body: JSON.stringify(payload) }),
+  trapPack: () =>
+    request<{
+      traps: TrapPackCase[];
+      count: number;
+      llm_available: boolean;
+      llm_provider: string;
+    }>("/simulate/trap-pack"),
+  runTrapPack: (payload: { file?: string; use_llm?: boolean } = {}) =>
+    request<TrapPackRunResponse>("/simulate/trap-pack/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };
